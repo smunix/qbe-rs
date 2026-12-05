@@ -139,131 +139,10 @@ pub fn filluse(fn_: &mut Fn, _cfg: &CfgInfo) -> UseInfo {
     uses
 }
 
-fn set_mask_bits(bs: &mut BitSet, mask: u64) {
-    (0..64usize)
-        .filter(|&bit| ((mask >> bit) & 1) != 0)
-        .for_each(|bit| bs.set(bit));
-}
-
-fn clear_mask_bits(bs: &mut BitSet, mask: u64) {
-    (0..64usize)
-        .filter(|&bit| ((mask >> bit) & 1) != 0)
-        .for_each(|bit| bs.clear(bit));
-}
-
-fn live_on_edge(
-    dst: &mut BitSet,
-    pred: BlkId,
-    succ: BlkId,
-    fn_: &Fn,
-    in_map: &SecondaryMap<BlkId, BitSet>,
-    gen_pred: &mut BitSet,
-) {
-    dst.copy_from(&in_map[succ]);
-    fn_.blks[succ].phis.iter().for_each(|phi| {
-        if let Some(t) = phi.to.as_tmp() {
-            dst.clear(t.index());
-        }
-    });
-    fn_.blks[succ].phis.iter().for_each(|phi| {
-        phi.args.iter().for_each(|&(pblk, arg)| {
-            if pblk == pred
-                && let Some(t) = arg.as_tmp()
-            {
-                dst.set(t.index());
-                gen_pred.set(t.index());
-            }
-        });
-    });
-}
-
 /// Internal liveness helper with `DebugFlags::L` suppressed for pruned SSA (`ssa.c:324-347`).
-pub(crate) fn compute_live_for_ssa<T: TargetSpec>(
-    fn_: &Fn,
-    _cfg: &CfgInfo,
-    target: &T,
-) -> LiveInfo {
-    let nblks = fn_.blks.len();
-    let ntmps = fn_.tmps.len();
-    let reg_info = target.reg_info();
-
-    let mut in_ = SecondaryMap::with_len(nblks, BitSet::new(ntmps));
-    let mut out_ = SecondaryMap::with_len(nblks, BitSet::new(ntmps));
-    let mut gen_ = SecondaryMap::with_len(nblks, BitSet::new(ntmps));
-    let nlive = SecondaryMap::with_len(nblks, [0i32; 2]);
-
-    let mut scratch_u = BitSet::new(ntmps);
-    let mut scratch_v = BitSet::new(ntmps);
-
-    let _ = (0usize..).find(|&iter| {
-        let mut changed = false;
-        fn_.rpo.iter().rev().copied().for_each(|bid| {
-            let blk = &fn_.blks[bid];
-            scratch_u.copy_from(&out_[bid]);
-
-            if let Some(s1) = blk.s1 {
-                live_on_edge(&mut scratch_v, bid, s1, fn_, &in_, &mut gen_[bid]);
-                out_[bid].union_with(&scratch_v);
-            }
-            if let Some(s2) = blk.s2 {
-                live_on_edge(&mut scratch_v, bid, s2, fn_, &in_, &mut gen_[bid]);
-                out_[bid].union_with(&scratch_v);
-            }
-            if out_[bid] != scratch_u {
-                changed = true;
-            }
-
-            set_mask_bits(&mut out_[bid], reg_info.rglob);
-            in_[bid].copy_from(&out_[bid]);
-
-            if blk.jmp.arg.as_call().is_some() {
-                let (rmask, _) = target.ret_regs(blk.jmp.arg);
-                set_mask_bits(&mut in_[bid], rmask);
-            } else if let Some(t) = blk.jmp.arg.as_tmp() {
-                gen_[bid].set(t.index());
-                in_[bid].set(t.index());
-            }
-
-            blk.ins.iter().rev().for_each(|ins| {
-                if ins.op == Op::Call && ins.arg[1].as_call().is_some() {
-                    let (rmask, _) = target.ret_regs(ins.arg[1]);
-                    clear_mask_bits(&mut in_[bid], rmask);
-                    let (amask, _) = target.arg_regs(ins.arg[1]);
-                    set_mask_bits(&mut in_[bid], amask);
-                }
-                if let Some(t) = ins.to.as_tmp() {
-                    gen_[bid].set(t.index());
-                    in_[bid].clear(t.index());
-                }
-                ins.arg.into_iter().for_each(|arg| match arg {
-                    Ref::Mem(mid) => {
-                        let mem = fn_.mems[mid];
-                        if let Some(bt) = mem.base.as_tmp() {
-                            gen_[bid].set(bt.index());
-                            in_[bid].set(bt.index());
-                        }
-                        if let Some(it) = mem.index.as_tmp() {
-                            gen_[bid].set(it.index());
-                            in_[bid].set(it.index());
-                        }
-                    }
-                    Ref::Tmp(t) => {
-                        gen_[bid].set(t.index());
-                        in_[bid].set(t.index());
-                    }
-                    _ => {}
-                });
-            });
-        });
-        iter > 0 && !changed
-    });
-
-    LiveInfo {
-        in_,
-        out_,
-        gen_,
-        nlive,
-    }
+#[cfg(test)]
+pub(crate) fn compute_live_for_ssa<T: TargetSpec>(fn_: &Fn, cfg: &CfgInfo, target: &T) -> LiveInfo {
+    crate::live::filllive_internal(fn_, cfg, target, None)
 }
 
 fn ref_index(t: TmpId, fn_: &mut Fn) -> TmpId {
@@ -513,7 +392,7 @@ pub fn ssa<T: TargetSpec>(
 
     fillfron(fn_, cfg, &mut dom_info);
     // Internal liveness runs with `DebugFlags::L` masked (`ssa.c:324-325`).
-    let live = compute_live_for_ssa(fn_, cfg, target);
+    let live = crate::live::filllive_internal(fn_, cfg, target, None);
 
     let orig_ntmp = fn_.tmps.len();
     let mut ren_origin = phiins(fn_, &dom_info, uses, &live)?;

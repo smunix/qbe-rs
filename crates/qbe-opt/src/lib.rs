@@ -9,9 +9,12 @@ pub mod fold;
 pub mod gcm;
 pub mod gvn;
 pub mod ifopt;
+pub mod live;
 pub mod loadopt;
 pub mod promote;
+pub mod rega;
 pub mod simpl;
+pub mod spill;
 pub mod ssa;
 
 pub use abi::elimsb;
@@ -26,9 +29,12 @@ pub use fold::{foldint, foldref, opfold};
 pub use gcm::{gcm, pinned};
 pub use gvn::{gvn, zeroval};
 pub use ifopt::ifconvert;
+pub use live::filllive;
 pub use loadopt::loadopt;
 pub use promote::promote;
+pub use rega::rega;
 pub use simpl::simpl;
+pub use spill::{fillcost, spill};
 pub use ssa::{filluse, phicls, ssa, ssacheck};
 
 #[cfg(test)]
@@ -5697,5 +5703,1241 @@ mod gvn_gcm_ifopt_simpl {
             fn_.blks[b_other].jmp,
             Jmp::new(JmpKind::Retl, snk_other_addr)
         );
+    }
+}
+
+#[cfg(test)]
+mod live_spill_rega {
+    use std::io::Write;
+
+    use qbe_ir::{
+        BitSet, Blk, BlkId, Cls, CompileError, DebugCtx, DebugFlags, Fn, Idx, Ins, InsBuf, Jmp,
+        JmpKind, Lnk, Op, Phi, Ref, RegInfo, RegLiveInfo, SecondaryMap, StringInterner, TMP0,
+        TargetKind, TargetSpec, TmpId, ValCls, print_fn,
+    };
+
+    use crate::rega::{Pmove, pmgen};
+    use crate::{fillcfg, fillcost, filllive, fillloop, filluse, rega, spill};
+
+    struct SmallMockTarget;
+
+    impl TargetSpec for SmallMockTarget {
+        fn kind(&self) -> TargetKind {
+            TargetKind::Arm64
+        }
+
+        fn name(&self) -> &'static str {
+            "small-mock"
+        }
+
+        fn reg_info(&self) -> RegInfo {
+            static RSAVE: [u8; 4] = [0, 1, 4, 5];
+            RegInfo {
+                gpr0: 0,
+                ngpr: 4,
+                fpr0: 4,
+                nfpr: 4,
+                rglob: 1u64 << 3,
+                nrglob: 1,
+                rsave: &RSAVE,
+                nrsave: [2, 2],
+            }
+        }
+
+        fn ret_regs(&self, call_ref: Ref) -> (u64, [u8; 2]) {
+            let v = call_ref.as_call().unwrap_or(0);
+            let ri = (v & 3) as u8;
+            let rf = ((v >> 2) & 3) as u8;
+            let mask = (0..ri).fold(0u64, |acc, i| acc | (1u64 << i))
+                | (0..rf).fold(0u64, |acc, i| acc | (1u64 << (4 + i)));
+            (mask, [ri, rf])
+        }
+
+        fn arg_regs(&self, call_ref: Ref) -> (u64, [u8; 2]) {
+            let v = call_ref.as_call().unwrap_or(0);
+            let ai = ((v >> 4) & 3) as u8;
+            let af = ((v >> 6) & 3) as u8;
+            let mask = (0..ai).fold(0u64, |acc, i| acc | (1u64 << i))
+                | (0..af).fold(0u64, |acc, i| acc | (1u64 << (4 + i)));
+            (mask, [ai, af])
+        }
+
+        fn mem_args(&self, _op: Op) -> u8 {
+            0
+        }
+
+        fn can_sel(&self) -> bool {
+            false
+        }
+
+        fn is_apple(&self) -> bool {
+            false
+        }
+
+        fn is_windows(&self) -> bool {
+            false
+        }
+
+        fn as_loc(&self) -> &'static str {
+            ".L"
+        }
+
+        fn as_sym(&self) -> &'static str {
+            ""
+        }
+    }
+
+    fn make_small_fn(name: &str) -> Fn {
+        let mut fn_ = Fn::new(name, Lnk::default());
+        fn_.bind_target_regs(SmallMockTarget.reg_info());
+        fn_
+    }
+
+    fn add_tmp(fn_: &mut Fn, name: &str, cls: Cls) -> TmpId {
+        let tid = fn_.new_tmp(None, cls);
+        fn_.tmps[tid].name = name.to_owned();
+        tid
+    }
+
+    fn bits_of(bs: &BitSet) -> Vec<usize> {
+        bs.iter_ones().collect()
+    }
+
+    fn assert_no_virtual_tmps(fn_: &Fn) {
+        let bad_refs: Vec<(BlkId, Ref)> = fn_
+            .rpo
+            .iter()
+            .copied()
+            .flat_map(|bid| {
+                let blk = &fn_.blks[bid];
+                let ins_refs = blk
+                    .ins
+                    .iter()
+                    .flat_map(|ins| [ins.to, ins.arg[0], ins.arg[1]])
+                    .collect::<Vec<_>>();
+                ins_refs
+                    .into_iter()
+                    .chain(std::iter::once(blk.jmp.arg))
+                    .filter(|r| matches!(r, Ref::Tmp(t) if t.as_u32() >= TMP0))
+                    .map(move |r| (bid, r))
+            })
+            .collect();
+        assert_eq!(bad_refs, Vec::<(BlkId, Ref)>::new());
+
+        let bad_mems: Vec<Ref> = fn_
+            .mems
+            .iter()
+            .flat_map(|m| [m.base, m.index])
+            .filter(|r| matches!(r, Ref::Tmp(t) if t.as_u32() >= TMP0))
+            .collect();
+        assert_eq!(bad_mems, Vec::<Ref>::new());
+    }
+
+    #[test]
+    fn filllive_return_rcall_overwrite_vs_intra_block_call_delta_and_debug_l() {
+        let mut fn_ = make_small_fn("live_calls");
+        let b_start = fn_.blks.push(Blk::new("start"));
+        let b_ret = fn_.blks.push(Blk::new("retblk"));
+        let b_dead = fn_.blks.push(Blk::new("dead"));
+        fn_.start = b_start;
+
+        let s = add_tmp(&mut fn_, "s", Cls::Kw);
+        let r = add_tmp(&mut fn_, "r", Cls::Kw);
+        let sum = add_tmp(&mut fn_, "sum", Cls::Kw);
+        let ghost = add_tmp(&mut fn_, "ghost", Cls::Kw);
+        let c1 = Ref::Con(fn_.get_con(1));
+        let c2 = Ref::Con(fn_.get_con(2));
+        let f0 = Ref::Con(fn_.new_con(qbe_ir::Con::single(1.0)));
+        let call_code = Ref::Call((2 << 4) | (1 << 6) | 1);
+        let ret_code = Ref::Call(1);
+
+        let r0 = Ref::Tmp(TmpId(0));
+        let r1 = Ref::Tmp(TmpId(1));
+        let r4 = Ref::Tmp(TmpId(4));
+
+        fn_.blks[b_start].ins = vec![
+            Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(s), c1, Ref::None),
+            Ins::new(Op::Copy, ValCls::Kw, r0, c1, Ref::None),
+            Ins::new(Op::Copy, ValCls::Kw, r1, c2, Ref::None),
+            Ins::new(Op::Copy, ValCls::Ks, r4, f0, Ref::None),
+            Ins::new(Op::Call, ValCls::Kw, Ref::None, c1, call_code),
+            Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(r), r0, Ref::None),
+            Ins::new(Op::Add, ValCls::Kw, Ref::Tmp(sum), Ref::Tmp(r), Ref::Tmp(s)),
+        ];
+        fn_.blks[b_start].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_start].s1 = Some(b_ret);
+
+        fn_.blks[b_ret].ins = vec![Ins::new(Op::Copy, ValCls::Kw, r0, Ref::Tmp(sum), Ref::None)];
+        fn_.blks[b_ret].jmp = Jmp::new(JmpKind::Ret0, ret_code);
+
+        fn_.blks[b_dead].ins = vec![Ins::new(
+            Op::Copy,
+            ValCls::Kw,
+            Ref::Tmp(ghost),
+            c1,
+            Ref::None,
+        )];
+        fn_.blks[b_dead].jmp = Jmp::new(JmpKind::Ret0, Ref::Call(0));
+
+        let cfg = fillcfg(&mut fn_, None);
+        let interner = StringInterner::new();
+        let mut dbg_buf = Vec::new();
+        let live = {
+            let mut dbg = DebugCtx {
+                flags: DebugFlags::L,
+                interner: &interner,
+                out: &mut dbg_buf,
+            };
+            filllive(&fn_, &cfg, &SmallMockTarget, Some(&mut dbg))
+        };
+
+        assert_eq!(live.nlive[b_ret], [1, 0]);
+        assert_eq!(bits_of(&live.out_[b_ret]), vec![3]);
+        assert_eq!(bits_of(&live.in_[b_ret]), vec![3, sum.index()]);
+        assert_eq!(bits_of(&live.gen_[b_ret]), vec![0, sum.index()]);
+
+        assert_eq!(live.nlive[b_start], [4, 2]);
+        assert_eq!(bits_of(&live.out_[b_start]), vec![3, sum.index()]);
+        assert_eq!(bits_of(&live.in_[b_start]), vec![3]);
+        assert_eq!(
+            bits_of(&live.gen_[b_start]),
+            vec![0, 1, 4, s.index(), r.index(), sum.index()]
+        );
+
+        assert_eq!(live.nlive[b_dead], [0, 0]);
+        assert_eq!(bits_of(&live.in_[b_dead]), Vec::<usize>::new());
+        assert_eq!(bits_of(&live.out_[b_dead]), Vec::<usize>::new());
+        assert_eq!(bits_of(&live.gen_[b_dead]), Vec::<usize>::new());
+
+        let expected_dbg = concat!(
+            "\n> Liveness analysis:\n",
+            "\tstart     in:   [ ]\n",
+            "\t          out:  [ sum ]\n",
+            "\t          gen:  [ s r sum ]\n",
+            "\t          live: 4 2\n",
+            "\tretblk    in:   [ sum ]\n",
+            "\t          out:  [ ]\n",
+            "\t          gen:  [ sum ]\n",
+            "\t          live: 1 0\n",
+        );
+        assert_eq!(String::from_utf8(dbg_buf).unwrap(), expected_dbg);
+    }
+
+    #[test]
+    fn fillcost_aggregates_loop_headers_and_weights_tmp_costs_with_debug_s() {
+        let mut fn_ = make_small_fn("cost_loop");
+        let b_start = fn_.blks.push(Blk::new("start"));
+        let b_hdr = fn_.blks.push(Blk::new("hdr"));
+        let b_body = fn_.blks.push(Blk::new("body"));
+        let b_exit = fn_.blks.push(Blk::new("exit"));
+        fn_.start = b_start;
+
+        let a = add_tmp(&mut fn_, "a", Cls::Kw);
+        let init = add_tmp(&mut fn_, "init", Cls::Kw);
+        let iv = add_tmp(&mut fn_, "i", Cls::Kw);
+        let t1 = add_tmp(&mut fn_, "t1", Cls::Kw);
+        let t2 = add_tmp(&mut fn_, "t2", Cls::Kw);
+        let next = add_tmp(&mut fn_, "next", Cls::Kw);
+        let c1 = Ref::Con(fn_.get_con(1));
+        let c7 = Ref::Con(fn_.get_con(7));
+        let r0 = Ref::Tmp(TmpId(0));
+
+        fn_.blks[b_start].ins = vec![
+            Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(a), c7, Ref::None),
+            Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(init), c1, Ref::None),
+        ];
+        fn_.blks[b_start].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_start].s1 = Some(b_hdr);
+
+        fn_.blks[b_hdr].phis = vec![Phi {
+            to: Ref::Tmp(iv),
+            cls: ValCls::Kw,
+            args: vec![(b_start, Ref::Tmp(init)), (b_body, Ref::Tmp(next))],
+        }];
+        fn_.blks[b_hdr].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(iv));
+        fn_.blks[b_hdr].s1 = Some(b_body);
+        fn_.blks[b_hdr].s2 = Some(b_exit);
+
+        fn_.blks[b_body].ins = vec![
+            Ins::new(Op::Add, ValCls::Kw, Ref::Tmp(t1), Ref::Tmp(iv), Ref::Tmp(a)),
+            Ins::new(Op::Mul, ValCls::Kw, Ref::Tmp(t2), Ref::Tmp(t1), Ref::Tmp(a)),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(next),
+                Ref::Tmp(t2),
+                Ref::Tmp(t1),
+            ),
+        ];
+        fn_.blks[b_body].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_body].s1 = Some(b_hdr);
+
+        fn_.blks[b_exit].ins = vec![Ins::new(Op::Copy, ValCls::Kw, r0, Ref::Tmp(iv), Ref::None)];
+        fn_.blks[b_exit].jmp = Jmp::new(JmpKind::Ret0, Ref::Call(1));
+
+        let cfg = fillcfg(&mut fn_, None);
+        let loops = fillloop(&fn_, &cfg);
+        let mut live = filllive(&fn_, &cfg, &SmallMockTarget, None);
+        assert_eq!(live.nlive[b_hdr], [3, 0]);
+        assert_eq!(live.nlive[b_body], [4, 0]);
+
+        let interner = StringInterner::new();
+        let mut dbg_buf = Vec::new();
+        {
+            let mut dbg = DebugCtx {
+                flags: DebugFlags::S,
+                interner: &interner,
+                out: &mut dbg_buf,
+            };
+            fillcost(&mut fn_, &cfg, &loops, &mut live, Some(&mut dbg));
+        }
+
+        assert_eq!(live.nlive[b_hdr], [4, 0]);
+        assert_eq!(
+            bits_of(&live.gen_[b_hdr]),
+            vec![a.index(), iv.index(), t1.index(), t2.index(), next.index()]
+        );
+
+        assert_eq!(fn_.tmps[TmpId(0)].cost, u32::MAX);
+        assert_eq!(fn_.tmps[a].cost, 21);
+        assert_eq!(fn_.tmps[init].cost, 2);
+        assert_eq!(fn_.tmps[iv].cost, 32);
+        assert_eq!(fn_.tmps[t1].cost, 30);
+        assert_eq!(fn_.tmps[t2].cost, 20);
+        assert_eq!(fn_.tmps[next].cost, 20);
+
+        let expected_dbg = concat!(
+            "\n> Loop information:\n",
+            "\thdr        (  4   0) [ a i t1 t2 next ]\n",
+            "\n> Spill costs:\n",
+            "\ta          21\n",
+            "\tinit       2\n",
+            "\ti          32\n",
+            "\tt1         30\n",
+            "\tt2         20\n",
+            "\tnext       20\n",
+            "\n",
+        );
+        assert_eq!(String::from_utf8(dbg_buf).unwrap(), expected_dbg);
+    }
+
+    #[test]
+    fn spill_bounds_10_live_gprs_under_4gpr_target_packs_slots_and_handles_bare_call() {
+        let mut fn_ = make_small_fn("spill_pressure");
+        let b0 = fn_.blks.push(Blk::new("start"));
+        fn_.start = b0;
+
+        let vs: Vec<(TmpId, ValCls)> = (0..10usize)
+            .map(|i| {
+                let (cls, vcls) = if i % 2 == 0 {
+                    (Cls::Kl, ValCls::Kl)
+                } else {
+                    (Cls::Kw, ValCls::Kw)
+                };
+                (add_tmp(&mut fn_, &format!("v{i}"), cls), vcls)
+            })
+            .collect();
+        let accs: Vec<TmpId> = (0..9usize)
+            .map(|i| add_tmp(&mut fn_, &format!("acc{i}"), Cls::Kw))
+            .collect();
+        let callee = Ref::Con(fn_.get_con(99));
+        let r0 = Ref::Tmp(TmpId(0));
+
+        vs.iter().enumerate().for_each(|(i, &(tid, vcls))| {
+            let c = Ref::Con(fn_.get_con((i as i64) + 1));
+            fn_.blks[b0]
+                .ins
+                .push(Ins::new(Op::Copy, vcls, Ref::Tmp(tid), c, Ref::None));
+        });
+        fn_.blks[b0].ins.push(Ins::new(
+            Op::Call,
+            ValCls::Kw,
+            Ref::None,
+            callee,
+            Ref::Call(0),
+        ));
+        fn_.blks[b0].ins.push(Ins::new(
+            Op::Add,
+            ValCls::Kw,
+            Ref::Tmp(accs[0]),
+            Ref::Tmp(vs[0].0),
+            Ref::Tmp(vs[1].0),
+        ));
+        (1..9usize).for_each(|i| {
+            fn_.blks[b0].ins.push(Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(accs[i]),
+                Ref::Tmp(accs[i - 1]),
+                Ref::Tmp(vs[i + 1].0),
+            ));
+        });
+        fn_.blks[b0].ins.push(Ins::new(
+            Op::Copy,
+            ValCls::Kw,
+            r0,
+            Ref::Tmp(accs[8]),
+            Ref::None,
+        ));
+        fn_.blks[b0].jmp = Jmp::new(JmpKind::Ret0, Ref::Call(1));
+
+        let cfg = fillcfg(&mut fn_, None);
+        let mut loops = fillloop(&fn_, &cfg);
+        let mut live = filllive(&fn_, &cfg, &SmallMockTarget, None);
+        assert_eq!(live.nlive[b0], [12, 2]);
+
+        fillcost(&mut fn_, &cfg, &loops, &mut live, None);
+        let interner = StringInterner::new();
+        let mut dbg_buf = Vec::new();
+        let reg_live = {
+            let mut dbg = DebugCtx {
+                flags: DebugFlags::S,
+                interner: &interner,
+                out: &mut dbg_buf,
+            };
+            spill(
+                &mut fn_,
+                &cfg,
+                live,
+                &loops,
+                &SmallMockTarget,
+                Some(&mut dbg),
+            )
+            .unwrap()
+        };
+
+        let post_live = filllive(&fn_, &cfg, &SmallMockTarget, None);
+        let reg_info = SmallMockTarget.reg_info();
+        assert_eq!(post_live.nlive[b0], [3, 2]);
+        assert!(post_live.nlive[b0][0] <= i32::from(reg_info.ngpr));
+        assert!(post_live.nlive[b0][1] <= i32::from(reg_info.nfpr));
+        assert_eq!(bits_of(&reg_live.in_[b0]), vec![3]);
+        assert_eq!(bits_of(&reg_live.out_[b0]), vec![0, 3]);
+
+        assert_eq!(fn_.slot, 16);
+        let actual_slots: Vec<Option<i32>> =
+            vs.iter().map(|&(tid, _)| fn_.tmps[tid].slot).collect();
+        assert_eq!(
+            actual_slots,
+            vec![
+                None,
+                Some(10),
+                Some(12),
+                Some(7),
+                Some(8),
+                Some(6),
+                Some(4),
+                Some(1),
+                Some(2),
+                Some(0),
+            ]
+        );
+
+        let mut expected_dbg = Vec::new();
+        writeln!(&mut expected_dbg, "\n> Block information:").unwrap();
+        writeln!(&mut expected_dbg, "\tstart      (    1) [ ]").unwrap();
+        writeln!(&mut expected_dbg, "\n> After spilling:").unwrap();
+        print_fn(&fn_, &interner, &mut expected_dbg).unwrap();
+        assert_eq!(
+            String::from_utf8(dbg_buf).unwrap(),
+            String::from_utf8(expected_dbg).unwrap()
+        );
+
+        rega(&mut fn_, &cfg, &mut loops, reg_live, &SmallMockTarget, None).unwrap();
+        assert_no_virtual_tmps(&fn_);
+    }
+
+    #[test]
+    fn rega_ssa_diamond_loop_phis_edge_weight_and_70_slot_cycle_widening() {
+        let mut fn_ = make_small_fn("rega_diamond_loop");
+        let b_start = fn_.blks.push(Blk::new("start"));
+        let b_hdr = fn_.blks.push(Blk::new("hdr"));
+        let b_then = fn_.blks.push(Blk::new("then"));
+        let b_else = fn_.blks.push(Blk::new("else"));
+        let b_latch = fn_.blks.push(Blk::new("latch"));
+        let b_exit = fn_.blks.push(Blk::new("exit"));
+        fn_.start = b_start;
+
+        let cond = add_tmp(&mut fn_, "cond", Cls::Kw);
+        let x0 = add_tmp(&mut fn_, "x0", Cls::Kw);
+        let px = add_tmp(&mut fn_, "px", Cls::Kw);
+        let py = add_tmp(&mut fn_, "py", Cls::Kl);
+        let tx = add_tmp(&mut fn_, "tx", Cls::Kw);
+        let ex = add_tmp(&mut fn_, "ex", Cls::Kw);
+        let mx = add_tmp(&mut fn_, "mx", Cls::Kw);
+        let ny = add_tmp(&mut fn_, "ny", Cls::Kl);
+        let res = add_tmp(&mut fn_, "res", Cls::Kw);
+
+        let c1 = Ref::Con(fn_.get_con(1));
+        let c2 = Ref::Con(fn_.get_con(2));
+        let c3 = Ref::Con(fn_.get_con(3));
+        let r0 = Ref::Tmp(TmpId(0));
+        let r1 = Ref::Tmp(TmpId(1));
+
+        fn_.blks[b_start].ins = vec![
+            Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(cond), r0, Ref::None),
+            Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(x0), r1, Ref::None),
+        ];
+        fn_.blks[b_start].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_start].s1 = Some(b_hdr);
+
+        fn_.blks[b_hdr].phis = vec![
+            Phi {
+                to: Ref::Tmp(px),
+                cls: ValCls::Kw,
+                args: vec![(b_start, Ref::Tmp(x0)), (b_latch, Ref::Tmp(mx))],
+            },
+            Phi {
+                to: Ref::Tmp(py),
+                cls: ValCls::Kl,
+                args: vec![(b_start, c2), (b_latch, Ref::Tmp(ny))],
+            },
+        ];
+        fn_.blks[b_hdr].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(cond));
+        fn_.blks[b_hdr].s1 = Some(b_then);
+        fn_.blks[b_hdr].s2 = Some(b_exit);
+
+        fn_.blks[b_then].ins = vec![Ins::new(
+            Op::Add,
+            ValCls::Kw,
+            Ref::Tmp(tx),
+            Ref::Tmp(px),
+            c1,
+        )];
+        fn_.blks[b_then].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(tx));
+        fn_.blks[b_then].s1 = Some(b_latch);
+        fn_.blks[b_then].s2 = Some(b_else);
+
+        fn_.blks[b_else].ins = vec![Ins::new(
+            Op::Add,
+            ValCls::Kw,
+            Ref::Tmp(ex),
+            Ref::Tmp(px),
+            c3,
+        )];
+        fn_.blks[b_else].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_else].s1 = Some(b_latch);
+
+        fn_.blks[b_latch].phis = vec![Phi {
+            to: Ref::Tmp(mx),
+            cls: ValCls::Kw,
+            args: vec![(b_then, Ref::Tmp(tx)), (b_else, Ref::Tmp(ex))],
+        }];
+        fn_.blks[b_latch].ins = vec![Ins::new(
+            Op::Add,
+            ValCls::Kl,
+            Ref::Tmp(ny),
+            Ref::Tmp(py),
+            c1,
+        )];
+        fn_.blks[b_latch].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_latch].s1 = Some(b_hdr);
+
+        fn_.blks[b_exit].ins = vec![
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(res),
+                Ref::Tmp(px),
+                Ref::Tmp(py),
+            ),
+            Ins::new(Op::Copy, ValCls::Kw, r0, Ref::Tmp(res), Ref::None),
+        ];
+        fn_.blks[b_exit].jmp = Jmp::new(JmpKind::Ret0, Ref::Call(1));
+        fn_.reg = (1u64 << 0) | (1u64 << 1);
+
+        let cfg = fillcfg(&mut fn_, None);
+        let _uses = filluse(&mut fn_, &cfg);
+        let mut loops = fillloop(&fn_, &cfg);
+        let orig_blk_count = fn_.blks.len();
+        let mut live = filllive(&fn_, &cfg, &SmallMockTarget, None);
+        fillcost(&mut fn_, &cfg, &loops, &mut live, None);
+        let reg_live = spill(&mut fn_, &cfg, live, &loops, &SmallMockTarget, None).unwrap();
+
+        let interner = StringInterner::new();
+        let mut dbg_buf = Vec::new();
+        {
+            let mut dbg = DebugCtx {
+                flags: DebugFlags::R,
+                interner: &interner,
+                out: &mut dbg_buf,
+            };
+            rega(
+                &mut fn_,
+                &cfg,
+                &mut loops,
+                reg_live,
+                &SmallMockTarget,
+                Some(&mut dbg),
+            )
+            .unwrap();
+        }
+
+        let non_empty_phis: Vec<BlkId> = fn_
+            .blks
+            .iter_enumerated()
+            .filter(|(_, blk)| !blk.phis.is_empty())
+            .map(|(bid, _)| bid)
+            .collect();
+        assert_eq!(non_empty_phis, Vec::<BlkId>::new());
+        assert_no_virtual_tmps(&fn_);
+        assert_eq!(
+            fn_.reg,
+            (1u64 << 0) | (1u64 << 1) | (1u64 << 2) | (1u64 << 3)
+        );
+
+        let split_blks: Vec<(String, i32, Jmp)> = (orig_blk_count..fn_.blks.len())
+            .map(BlkId::from_index)
+            .map(|sb| {
+                (
+                    fn_.blks[sb].name.clone(),
+                    loops.weight[sb],
+                    fn_.blks[sb].jmp,
+                )
+            })
+            .collect();
+        assert_eq!(
+            split_blks,
+            vec![
+                ("start_hdr".to_owned(), 5, Jmp::new(JmpKind::Jmp, Ref::None)),
+                (
+                    "then_latch".to_owned(),
+                    10,
+                    Jmp::new(JmpKind::Jmp, Ref::None)
+                ),
+                (
+                    "then_else".to_owned(),
+                    10,
+                    Jmp::new(JmpKind::Jmp, Ref::None)
+                ),
+            ]
+        );
+
+        let dbg_str = String::from_utf8(dbg_buf).unwrap();
+        let mut expected_after = Vec::new();
+        writeln!(&mut expected_after, "\n> After register allocation:").unwrap();
+        print_fn(&fn_, &interner, &mut expected_after).unwrap();
+        let expected_after_str = String::from_utf8(expected_after).unwrap();
+        let after_pos = dbg_str
+            .find("\n> After register allocation:\n")
+            .expect("missing After register allocation section");
+        assert_eq!(&dbg_str[after_pos..], expected_after_str);
+
+        let post_cfg = fillcfg(&mut fn_, Some(&loops));
+        assert_eq!(fn_.rpo[0], fn_.start);
+        assert_eq!(post_cfg.preds[fn_.start], Vec::<BlkId>::new());
+
+        let cycle_len: i32 = 70;
+        let pm: Vec<Pmove> = (0..cycle_len)
+            .map(|i| Pmove {
+                src: Ref::Slot((i + 1) % cycle_len),
+                dst: Ref::Slot(i),
+                cls: if i == 0 { ValCls::Kl } else { ValCls::Kw },
+            })
+            .collect();
+        let mut pm_buf = InsBuf::new();
+        pmgen(&pm, &mut pm_buf).unwrap();
+        let emitted = pm_buf.finish();
+        let expected_swaps: Vec<Ins> = (1..cycle_len)
+            .map(|i| {
+                Ins::new(
+                    Op::Swap,
+                    ValCls::Kl,
+                    Ref::None,
+                    Ref::Slot((i + 1) % cycle_len),
+                    Ref::Slot(i),
+                )
+            })
+            .collect();
+        assert_eq!(emitted, expected_swaps);
+
+        let mut cyc = make_small_fn("rega_72_slot_cycle");
+        let c_start = cyc.blks.push(Blk::new("start"));
+        let c_hdr = cyc.blks.push(Blk::new("hdr"));
+        let c_latch = cyc.blks.push(Blk::new("latch"));
+        let c_exit = cyc.blks.push(Blk::new("exit"));
+        cyc.start = c_start;
+
+        let n_phis = 72usize;
+        let cyc_cond = add_tmp(&mut cyc, "cond", Cls::Kw);
+        let cyc_k0 = add_tmp(&mut cyc, "k0", Cls::Kw);
+        let cyc_k1 = add_tmp(&mut cyc, "k1", Cls::Kw);
+        let cts: Vec<TmpId> = (0..7usize)
+            .map(|i| add_tmp(&mut cyc, &format!("ct{i}"), Cls::Kw))
+            .collect();
+        let et0 = add_tmp(&mut cyc, "et0", Cls::Kw);
+        let et1 = add_tmp(&mut cyc, "et1", Cls::Kw);
+        let inits: Vec<TmpId> = (0..n_phis)
+            .map(|i| {
+                let cls = if i == 0 { Cls::Kl } else { Cls::Kw };
+                add_tmp(&mut cyc, &format!("in{i}"), cls)
+            })
+            .collect();
+        let phis: Vec<TmpId> = (0..n_phis)
+            .map(|i| {
+                let cls = if i == 0 { Cls::Kl } else { Cls::Kw };
+                add_tmp(&mut cyc, &format!("p{i}"), cls)
+            })
+            .collect();
+        let c1_cyc = Ref::Con(cyc.get_con(1));
+        let c2_cyc = Ref::Con(cyc.get_con(2));
+
+        cyc.blks[c_start].ins.push(Ins::new(
+            Op::Copy,
+            ValCls::Kw,
+            Ref::Tmp(cyc_cond),
+            r0,
+            Ref::None,
+        ));
+        cyc.blks[c_start].ins.push(Ins::new(
+            Op::Copy,
+            ValCls::Kw,
+            Ref::Tmp(cyc_k0),
+            c1_cyc,
+            Ref::None,
+        ));
+        cyc.blks[c_start].ins.push(Ins::new(
+            Op::Copy,
+            ValCls::Kw,
+            Ref::Tmp(cyc_k1),
+            c2_cyc,
+            Ref::None,
+        ));
+        inits.iter().enumerate().for_each(|(i, &tid)| {
+            let vcls = if i == 0 { ValCls::Kl } else { ValCls::Kw };
+            let con = Ref::Con(cyc.get_con(i as i64));
+            cyc.blks[c_start]
+                .ins
+                .push(Ins::new(Op::Copy, vcls, Ref::Tmp(tid), con, Ref::None));
+        });
+        cyc.blks[c_start].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        cyc.blks[c_start].s1 = Some(c_hdr);
+
+        cyc.blks[c_hdr].phis = (0..n_phis)
+            .map(|i| Phi {
+                to: Ref::Tmp(phis[i]),
+                cls: if i == 0 { ValCls::Kl } else { ValCls::Kw },
+                args: vec![
+                    (c_start, Ref::Tmp(inits[i])),
+                    (c_latch, Ref::Tmp(phis[(i + 1) % n_phis])),
+                ],
+            })
+            .collect();
+        cyc.blks[c_hdr].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(cyc_cond));
+        cyc.blks[c_hdr].s1 = Some(c_latch);
+        cyc.blks[c_hdr].s2 = Some(c_exit);
+
+        cyc.blks[c_latch].ins = vec![
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(cts[0]),
+                Ref::Tmp(cyc_k0),
+                Ref::Tmp(cyc_k1),
+            ),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(cts[1]),
+                Ref::Tmp(cts[0]),
+                Ref::Tmp(cyc_k0),
+            ),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(cts[2]),
+                Ref::Tmp(cts[1]),
+                Ref::Tmp(cyc_k1),
+            ),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(cts[3]),
+                Ref::Tmp(cts[2]),
+                Ref::Tmp(cyc_cond),
+            ),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(cts[4]),
+                Ref::Tmp(cts[3]),
+                Ref::Tmp(cyc_k0),
+            ),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(cts[5]),
+                Ref::Tmp(cts[4]),
+                Ref::Tmp(cyc_k1),
+            ),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(cts[6]),
+                Ref::Tmp(cts[5]),
+                Ref::Tmp(cyc_cond),
+            ),
+        ];
+        cyc.blks[c_latch].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        cyc.blks[c_latch].s1 = Some(c_hdr);
+
+        cyc.blks[c_exit].ins = vec![
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(et0),
+                Ref::Tmp(cyc_k0),
+                Ref::Tmp(cyc_k1),
+            ),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(et1),
+                Ref::Tmp(et0),
+                Ref::Tmp(phis[0]),
+            ),
+            Ins::new(Op::Copy, ValCls::Kw, r0, Ref::Tmp(et1), Ref::None),
+        ];
+        cyc.blks[c_exit].jmp = Jmp::new(JmpKind::Ret0, Ref::Call(1));
+        cyc.reg = 1u64 << 0;
+
+        let c_cfg = fillcfg(&mut cyc, None);
+        let _c_uses = filluse(&mut cyc, &c_cfg);
+        let mut c_loops = fillloop(&cyc, &c_cfg);
+        let mut c_live = filllive(&cyc, &c_cfg, &SmallMockTarget, None);
+        fillcost(&mut cyc, &c_cfg, &c_loops, &mut c_live, None);
+        let c_reg_live = spill(&mut cyc, &c_cfg, c_live, &c_loops, &SmallMockTarget, None).unwrap();
+        rega(
+            &mut cyc,
+            &c_cfg,
+            &mut c_loops,
+            c_reg_live,
+            &SmallMockTarget,
+            None,
+        )
+        .unwrap();
+
+        let cyc_non_empty_phis: Vec<BlkId> = cyc
+            .blks
+            .iter_enumerated()
+            .filter(|(_, blk)| !blk.phis.is_empty())
+            .map(|(bid, _)| bid)
+            .collect();
+        assert_eq!(cyc_non_empty_phis, Vec::<BlkId>::new());
+        assert_no_virtual_tmps(&cyc);
+
+        let latch_hdr_id = cyc
+            .blks
+            .iter_enumerated()
+            .find(|(_, blk)| blk.name == "latch_hdr")
+            .map(|(bid, _)| bid)
+            .unwrap();
+        assert_eq!(c_loops.weight[latch_hdr_id], 10);
+        let swap_classes: Vec<ValCls> = cyc.blks[latch_hdr_id]
+            .ins
+            .iter()
+            .filter(|ins| ins.op == Op::Swap)
+            .map(|ins| ins.cls)
+            .collect();
+        assert_eq!(swap_classes, vec![ValCls::Kl; 71]);
+
+        let mut oom = make_small_fn("rega_no_more_regs");
+        let ob0 = oom.blks.push(Blk::new("start"));
+        oom.start = ob0;
+        let tids: Vec<TmpId> = (0..5usize)
+            .map(|i| add_tmp(&mut oom, &format!("t{i}"), Cls::Kw))
+            .collect();
+        oom.blks[ob0].jmp = Jmp::new(JmpKind::Ret0, Ref::Call(0));
+        let oom_cfg = fillcfg(&mut oom, None);
+        let mut oom_loops = fillloop(&oom, &oom_cfg);
+        let mut out_bs = BitSet::new(oom.tmps.len());
+        out_bs.set(3);
+        tids.iter().for_each(|&t| out_bs.set(t.index()));
+        let mut in_map = SecondaryMap::with_len(oom.blks.len(), BitSet::new(oom.tmps.len()));
+        let mut out_map = SecondaryMap::with_len(oom.blks.len(), BitSet::new(oom.tmps.len()));
+        in_map[ob0].set(3);
+        out_map[ob0] = out_bs;
+        let bad_reg_live = RegLiveInfo {
+            in_: in_map,
+            out_: out_map,
+        };
+        match rega(
+            &mut oom,
+            &oom_cfg,
+            &mut oom_loops,
+            bad_reg_live,
+            &SmallMockTarget,
+            None,
+        )
+        .unwrap_err()
+        {
+            CompileError::Internal { pass, message } => {
+                assert_eq!(pass, "rega");
+                assert_eq!(message, "no more regs");
+            }
+            other => panic!("expected Internal(no more regs), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spill_and_rega_handle_mem_operands_call_regcpy_and_fp_pmgen_widening() {
+        let mut fn_ = make_small_fn("mem_call_fp");
+        let b0 = fn_.blks.push(Blk::new("start"));
+        fn_.start = b0;
+
+        let base = add_tmp(&mut fn_, "base", Cls::Kl);
+        let idx = add_tmp(&mut fn_, "idx", Cls::Kl);
+        let loaded = add_tmp(&mut fn_, "ld", Cls::Kw);
+        let fv = add_tmp(&mut fn_, "fv", Cls::Kd);
+        let sum = add_tmp(&mut fn_, "sum", Cls::Kw);
+        let sum2 = add_tmp(&mut fn_, "sum2", Cls::Kw);
+        let r0 = Ref::Tmp(TmpId(0));
+        let r1 = Ref::Tmp(TmpId(1));
+        let r4 = Ref::Tmp(TmpId(4));
+        let callee = Ref::Con(fn_.get_con(55));
+        let mid = fn_.mems.push(qbe_ir::Addr {
+            offset: qbe_ir::Con::Undef,
+            base: Ref::Tmp(base),
+            index: Ref::Tmp(idx),
+            scale: 4,
+        });
+
+        fn_.blks[b0].ins = vec![
+            Ins::new(Op::Copy, ValCls::Kl, Ref::Tmp(base), r0, Ref::None),
+            Ins::new(Op::Copy, ValCls::Kl, Ref::Tmp(idx), r1, Ref::None),
+            Ins::new(
+                Op::Call,
+                ValCls::Kw,
+                Ref::None,
+                callee,
+                Ref::Call(1 | (1 << 2)),
+            ),
+            Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(sum), r0, Ref::None),
+            Ins::new(Op::Copy, ValCls::Kd, Ref::Tmp(fv), r4, Ref::None),
+            Ins::new(
+                Op::Load,
+                ValCls::Kw,
+                Ref::Tmp(loaded),
+                Ref::Mem(mid),
+                Ref::None,
+            ),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(sum2),
+                Ref::Tmp(sum),
+                Ref::Tmp(loaded),
+            ),
+            Ins::new(Op::Copy, ValCls::Kw, r0, Ref::Tmp(sum2), Ref::None),
+            Ins::new(Op::Copy, ValCls::Kd, r4, Ref::Tmp(fv), Ref::None),
+        ];
+        fn_.blks[b0].jmp = Jmp::new(JmpKind::Ret0, Ref::Call(1 | (1 << 2)));
+        fn_.reg = (1u64 << 0) | (1u64 << 1);
+
+        let cfg = fillcfg(&mut fn_, None);
+        let mut loops = fillloop(&fn_, &cfg);
+        let mut live = filllive(&fn_, &cfg, &SmallMockTarget, None);
+        fillcost(&mut fn_, &cfg, &loops, &mut live, None);
+        let reg_live = spill(&mut fn_, &cfg, live, &loops, &SmallMockTarget, None).unwrap();
+        rega(&mut fn_, &cfg, &mut loops, reg_live, &SmallMockTarget, None).unwrap();
+        assert_no_virtual_tmps(&fn_);
+        assert_eq!(
+            fn_.mems[mid],
+            qbe_ir::Addr {
+                offset: qbe_ir::Con::Undef,
+                base: Ref::Tmp(TmpId(2)),
+                index: Ref::Tmp(TmpId(1)),
+                scale: 4,
+            }
+        );
+
+        let stem_cycle = vec![
+            Pmove {
+                src: Ref::Slot(1),
+                dst: Ref::Slot(0),
+                cls: ValCls::Ks,
+            },
+            Pmove {
+                src: Ref::Slot(2),
+                dst: Ref::Slot(1),
+                cls: ValCls::Kd,
+            },
+            Pmove {
+                src: Ref::Slot(1),
+                dst: Ref::Slot(2),
+                cls: ValCls::Ks,
+            },
+        ];
+        let mut buf = InsBuf::new();
+        pmgen(&stem_cycle, &mut buf).unwrap();
+        assert_eq!(
+            buf.finish(),
+            vec![
+                Ins::new(Op::Copy, ValCls::Ks, Ref::Slot(0), Ref::Slot(1), Ref::None),
+                Ins::new(Op::Swap, ValCls::Kd, Ref::None, Ref::Slot(1), Ref::Slot(2)),
+            ]
+        );
+
+        let bad_mix = vec![
+            Pmove {
+                src: Ref::Slot(1),
+                dst: Ref::Slot(0),
+                cls: ValCls::Kw,
+            },
+            Pmove {
+                src: Ref::Slot(0),
+                dst: Ref::Slot(1),
+                cls: ValCls::Ks,
+            },
+        ];
+        let mut bad_buf = InsBuf::new();
+        match pmgen(&bad_mix, &mut bad_buf).unwrap_err() {
+            CompileError::Internal { pass, message } => {
+                assert_eq!(pass, "rega");
+                assert_eq!(message, "parallel move class base mismatch: Kw vs Ks");
+            }
+            other => panic!("expected Internal class mismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rega_split_edge_weight_midpoint_handles_saturated_i32_max_and_sets_rpo_id() {
+        let mut fn_ = make_small_fn("rega_saturated_weight");
+        let b_start = fn_.blks.push(Blk::new("start"));
+        let b_mid = fn_.blks.push(Blk::new("mid"));
+        let b_join = fn_.blks.push(Blk::new("join"));
+        fn_.start = b_start;
+
+        let cond = add_tmp(&mut fn_, "cond", Cls::Kw);
+        let p = add_tmp(&mut fn_, "p", Cls::Kw);
+        let c1 = Ref::Con(fn_.get_con(1));
+        let c2 = Ref::Con(fn_.get_con(2));
+        let r0 = Ref::Tmp(TmpId(0));
+
+        fn_.blks[b_start].ins = vec![Ins::new(
+            Op::Copy,
+            ValCls::Kw,
+            Ref::Tmp(cond),
+            r0,
+            Ref::None,
+        )];
+        fn_.blks[b_start].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(cond));
+        fn_.blks[b_start].s1 = Some(b_mid);
+        fn_.blks[b_start].s2 = Some(b_join);
+
+        fn_.blks[b_mid].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_mid].s1 = Some(b_join);
+
+        fn_.blks[b_join].phis = vec![Phi {
+            to: Ref::Tmp(p),
+            cls: ValCls::Kw,
+            args: vec![(b_start, c1), (b_mid, c2)],
+        }];
+        fn_.blks[b_join].ins = vec![Ins::new(Op::Copy, ValCls::Kw, r0, Ref::Tmp(p), Ref::None)];
+        fn_.blks[b_join].jmp = Jmp::new(JmpKind::Ret0, Ref::Call(1));
+        fn_.reg = 1u64 << 0;
+
+        let cfg = fillcfg(&mut fn_, None);
+        let mut loops = fillloop(&fn_, &cfg);
+        let orig_blk_count = fn_.blks.len();
+        let mut live = filllive(&fn_, &cfg, &SmallMockTarget, None);
+        fillcost(&mut fn_, &cfg, &loops, &mut live, None);
+        let reg_live = spill(&mut fn_, &cfg, live, &loops, &SmallMockTarget, None).unwrap();
+
+        loops.weight.set(b_start, 1_000_000_000);
+        loops.weight.set(b_mid, i32::MAX);
+        loops.weight.set(b_join, i32::MAX);
+
+        rega(&mut fn_, &cfg, &mut loops, reg_live, &SmallMockTarget, None).unwrap();
+        assert_no_virtual_tmps(&fn_);
+
+        let split_blks: Vec<(String, i32, Option<u32>, BlkId)> = (orig_blk_count..fn_.blks.len())
+            .map(BlkId::from_index)
+            .map(|sb| {
+                let rpo_id = fn_.blks[sb].rpo_id;
+                let rpo_entry = fn_.rpo[rpo_id.unwrap() as usize];
+                (
+                    fn_.blks[sb].name.clone(),
+                    loops.weight[sb],
+                    rpo_id,
+                    rpo_entry,
+                )
+            })
+            .collect();
+        assert_eq!(
+            split_blks,
+            vec![
+                (
+                    "start_join".to_owned(),
+                    1_573_741_823,
+                    Some(3),
+                    BlkId::from_index(3),
+                ),
+                (
+                    "mid_join".to_owned(),
+                    i32::MAX,
+                    Some(4),
+                    BlkId::from_index(4),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn rega_doblk_wait_list_recolors_hinted_tmp_and_emits_saved_copy_before_clobber() {
+        let mut fn_ = make_small_fn("rega_wait_list_recolor");
+        let b_start = fn_.blks.push(Blk::new("start"));
+        let b1 = fn_.blks.push(Blk::new("b1"));
+        let b2 = fn_.blks.push(Blk::new("b2"));
+        fn_.start = b_start;
+
+        let cond = add_tmp(&mut fn_, "cond", Cls::Kw);
+        let a = add_tmp(&mut fn_, "a", Cls::Kw);
+        let x = add_tmp(&mut fn_, "x", Cls::Kw);
+        let x1 = add_tmp(&mut fn_, "x1", Cls::Kw);
+        let c1 = Ref::Con(fn_.get_con(1));
+        let c11 = Ref::Con(fn_.get_con(11));
+        let c22 = Ref::Con(fn_.get_con(22));
+        let r0 = Ref::Tmp(TmpId(0));
+        let r1 = Ref::Tmp(TmpId(1));
+        let r2 = Ref::Tmp(TmpId(2));
+
+        fn_.blks[b_start].ins = vec![
+            Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(cond), c1, Ref::None),
+            Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(a), c11, Ref::None),
+            Ins::new(Op::Add, ValCls::Kw, Ref::Tmp(x), Ref::Tmp(a), c22),
+        ];
+        fn_.blks[b_start].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(cond));
+        fn_.blks[b_start].s1 = Some(b1);
+        fn_.blks[b_start].s2 = Some(b2);
+
+        fn_.blks[b1].ins = vec![
+            Ins::new(Op::Add, ValCls::Kw, Ref::Tmp(x1), Ref::Tmp(x), Ref::Tmp(x)),
+            Ins::new(Op::Copy, ValCls::Kw, r1, Ref::Tmp(x1), Ref::None),
+            Ins::new(Op::Copy, ValCls::Kw, r0, Ref::Tmp(x), Ref::None),
+        ];
+        fn_.blks[b1].jmp = Jmp::new(JmpKind::Ret0, Ref::Call(2));
+
+        fn_.blks[b2].ins = vec![Ins::new(Op::Copy, ValCls::Kw, r0, Ref::Tmp(a), Ref::None)];
+        fn_.blks[b2].jmp = Jmp::new(JmpKind::Ret0, Ref::Call(1));
+
+        let cfg = fillcfg(&mut fn_, None);
+        let mut loops = fillloop(&fn_, &cfg);
+        let mut live = filllive(&fn_, &cfg, &SmallMockTarget, None);
+        fillcost(&mut fn_, &cfg, &loops, &mut live, None);
+        let reg_live = spill(&mut fn_, &cfg, live, &loops, &SmallMockTarget, None).unwrap();
+        rega(&mut fn_, &cfg, &mut loops, reg_live, &SmallMockTarget, None).unwrap();
+        assert_no_virtual_tmps(&fn_);
+
+        assert_eq!(
+            fn_.blks[b_start].ins,
+            vec![
+                Ins::new(Op::Copy, ValCls::Kw, r2, c1, Ref::None),
+                Ins::new(Op::Copy, ValCls::Kw, r0, c11, Ref::None),
+                Ins::new(Op::Copy, ValCls::Kw, r1, r0, Ref::None),
+                Ins::new(Op::Add, ValCls::Kw, r0, r0, c22),
+            ]
+        );
+        assert_eq!(fn_.blks[b_start].jmp, Jmp::new(JmpKind::Jnz, r2));
+    }
+
+    #[test]
+    fn spill_spills_jmp_arg_to_slot_and_rega_preserves_slot_branch() {
+        let mut fn_ = make_small_fn("spill_jmp_arg");
+        let b_start = fn_.blks.push(Blk::new("start"));
+        let b1 = fn_.blks.push(Blk::new("b1"));
+        let b2 = fn_.blks.push(Blk::new("b2"));
+        fn_.start = b_start;
+
+        let cond = add_tmp(&mut fn_, "cond", Cls::Kw);
+        let k0 = add_tmp(&mut fn_, "k0", Cls::Kw);
+        let k1 = add_tmp(&mut fn_, "k1", Cls::Kw);
+        let k2 = add_tmp(&mut fn_, "k2", Cls::Kw);
+        let a1 = add_tmp(&mut fn_, "a1", Cls::Kw);
+        let a2 = add_tmp(&mut fn_, "a2", Cls::Kw);
+        let d1 = add_tmp(&mut fn_, "d1", Cls::Kw);
+        let d2 = add_tmp(&mut fn_, "d2", Cls::Kw);
+        let c1 = Ref::Con(fn_.get_con(1));
+        let c10 = Ref::Con(fn_.get_con(10));
+        let c20 = Ref::Con(fn_.get_con(20));
+        let c30 = Ref::Con(fn_.get_con(30));
+        let r0 = Ref::Tmp(TmpId(0));
+
+        fn_.blks[b_start].ins = vec![
+            Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(cond), c1, Ref::None),
+            Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(k0), c10, Ref::None),
+            Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(k1), c20, Ref::None),
+            Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(k2), c30, Ref::None),
+        ];
+        fn_.blks[b_start].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(cond));
+        fn_.blks[b_start].s1 = Some(b1);
+        fn_.blks[b_start].s2 = Some(b2);
+
+        fn_.blks[b1].ins = vec![
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(a1),
+                Ref::Tmp(k0),
+                Ref::Tmp(k1),
+            ),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(a2),
+                Ref::Tmp(a1),
+                Ref::Tmp(k2),
+            ),
+            Ins::new(Op::Copy, ValCls::Kw, r0, Ref::Tmp(a2), Ref::None),
+        ];
+        fn_.blks[b1].jmp = Jmp::new(JmpKind::Ret0, Ref::Call(1));
+
+        fn_.blks[b2].ins = vec![
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(d1),
+                Ref::Tmp(k0),
+                Ref::Tmp(k1),
+            ),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(d2),
+                Ref::Tmp(d1),
+                Ref::Tmp(k2),
+            ),
+            Ins::new(Op::Copy, ValCls::Kw, r0, Ref::Tmp(d2), Ref::None),
+        ];
+        fn_.blks[b2].jmp = Jmp::new(JmpKind::Ret0, Ref::Call(1));
+
+        let cfg = fillcfg(&mut fn_, None);
+        let mut loops = fillloop(&fn_, &cfg);
+        let mut live = filllive(&fn_, &cfg, &SmallMockTarget, None);
+        fillcost(&mut fn_, &cfg, &loops, &mut live, None);
+        let reg_live = spill(&mut fn_, &cfg, live, &loops, &SmallMockTarget, None).unwrap();
+
+        assert_eq!(fn_.tmps[cond].slot, Some(0));
+        assert_eq!(fn_.blks[b_start].jmp, Jmp::new(JmpKind::Jnz, Ref::Slot(0)));
+        assert_eq!(
+            fn_.blks[b_start].ins,
+            vec![
+                Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(cond), c1, Ref::None),
+                Ins::new(
+                    Op::Storew,
+                    ValCls::Kw,
+                    Ref::None,
+                    Ref::Tmp(cond),
+                    Ref::Slot(0)
+                ),
+                Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(k0), c10, Ref::None),
+                Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(k1), c20, Ref::None),
+                Ins::new(Op::Copy, ValCls::Kw, Ref::Tmp(k2), c30, Ref::None),
+            ]
+        );
+
+        rega(&mut fn_, &cfg, &mut loops, reg_live, &SmallMockTarget, None).unwrap();
+        assert_no_virtual_tmps(&fn_);
+        assert_eq!(fn_.blks[b_start].jmp, Jmp::new(JmpKind::Jnz, Ref::Slot(0)));
     }
 }
