@@ -4,8 +4,14 @@ pub mod abi;
 pub mod alias;
 pub mod cfg;
 pub mod coalesce;
+pub mod copy;
+pub mod fold;
+pub mod gcm;
+pub mod gvn;
+pub mod ifopt;
 pub mod loadopt;
 pub mod promote;
+pub mod simpl;
 pub mod ssa;
 
 pub use abi::elimsb;
@@ -15,8 +21,14 @@ pub use cfg::{
     sdom, simplcfg, simpljmp,
 };
 pub use coalesce::coalesce;
+pub use copy::{copyref, narrowpars, phicopyref};
+pub use fold::{foldint, foldref, opfold};
+pub use gcm::{gcm, pinned};
+pub use gvn::{gvn, zeroval};
+pub use ifopt::ifconvert;
 pub use loadopt::loadopt;
 pub use promote::promote;
+pub use simpl::simpl;
 pub use ssa::{filluse, phicls, ssa, ssacheck};
 
 #[cfg(test)]
@@ -3755,5 +3767,1935 @@ mod alias_load_coalesce {
 
         let uses = filluse(&mut fn_, &cfg);
         ssacheck(&fn_, &cfg, &dom_info, &uses).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod gvn_gcm_ifopt_simpl {
+    use std::io::Write;
+
+    use qbe_ir::{
+        Blk, Cls, CompileError, Con, DebugCtx, DebugFlags, FloatKind, Fn, Ins, Jmp, JmpKind, Lnk,
+        Op, Phi, Ref, RegInfo, StringInterner, Sym, SymId, SymKind, TargetKind, TargetSpec, TmpId,
+        ValCls, print_fn,
+    };
+
+    use crate::{
+        copyref, fillcfg, filldom, fillloop, filluse, foldint, foldref, gcm, gvn, ifconvert,
+        narrowpars, opfold, phicopyref, pinned, simpl, simplcfg, ssacheck, zeroval,
+    };
+
+    struct TestTarget;
+
+    impl TargetSpec for TestTarget {
+        fn kind(&self) -> TargetKind {
+            TargetKind::Amd64Sysv
+        }
+
+        fn name(&self) -> &'static str {
+            "test-amd64"
+        }
+
+        fn reg_info(&self) -> RegInfo {
+            static RSAVE: [u8; 4] = [0, 1, 16, 17];
+            RegInfo {
+                gpr0: 0,
+                ngpr: 16,
+                fpr0: 16,
+                nfpr: 15,
+                rglob: (1u64 << 4) | (1u64 << 5),
+                nrglob: 2,
+                rsave: &RSAVE,
+                nrsave: [2, 2],
+            }
+        }
+
+        fn ret_regs(&self, _call_ref: Ref) -> (u64, [u8; 2]) {
+            (0, [0, 0])
+        }
+
+        fn arg_regs(&self, _call_ref: Ref) -> (u64, [u8; 2]) {
+            (0, [0, 0])
+        }
+
+        fn mem_args(&self, _op: Op) -> u8 {
+            0
+        }
+
+        fn can_sel(&self) -> bool {
+            true
+        }
+
+        fn is_apple(&self) -> bool {
+            false
+        }
+
+        fn is_windows(&self) -> bool {
+            false
+        }
+
+        fn as_loc(&self) -> &'static str {
+            ".L"
+        }
+
+        fn as_sym(&self) -> &'static str {
+            ""
+        }
+    }
+
+    fn make_fn(name: &str) -> Fn {
+        let mut fn_ = Fn::new(name, Lnk::default());
+        fn_.bind_target_regs(TestTarget.reg_info());
+        fn_
+    }
+
+    fn add_named_tmp(fn_: &mut Fn, name: &str, cls: Cls) -> TmpId {
+        let tid = fn_.new_tmp(None, cls);
+        fn_.tmps[tid].name = name.to_owned();
+        tid
+    }
+
+    #[test]
+    fn fold_integer_float_address_and_overflow_div0_safety() {
+        let mut fn_ = make_fn("fold_test");
+        let dst = Ref::Tmp(add_named_tmp(&mut fn_, "dst", Cls::Kl));
+
+        assert_eq!(
+            foldint(Op::Add, false, &Con::int(i32::MAX as i64), &Con::int(1)),
+            Some(Con::int(0x8000_0000u64 as i64))
+        );
+        assert_eq!(
+            foldint(Op::Add, true, &Con::int(i64::MAX), &Con::int(1)),
+            Some(Con::int(i64::MIN))
+        );
+        assert_eq!(
+            foldint(Op::Sub, true, &Con::int(10), &Con::int(25)),
+            Some(Con::int(-15))
+        );
+        assert_eq!(
+            foldint(Op::Neg, true, &Con::int(i64::MIN), &Con::int(0)),
+            Some(Con::int(i64::MIN))
+        );
+        assert_eq!(
+            foldint(Op::Mul, false, &Con::int(-3), &Con::int(7)),
+            Some(Con::int(-21))
+        );
+        assert_eq!(
+            foldint(Op::Div, false, &Con::int(-9), &Con::int(2)),
+            Some(Con::int(-4))
+        );
+        assert_eq!(
+            foldint(Op::Rem, false, &Con::int(-9), &Con::int(2)),
+            Some(Con::int(-1))
+        );
+        assert_eq!(
+            foldint(Op::Udiv, false, &Con::int(-2), &Con::int(2)),
+            Some(Con::int(0x7fff_ffff))
+        );
+        assert_eq!(
+            foldint(Op::Urem, false, &Con::int(-1), &Con::int(10)),
+            Some(Con::int(5))
+        );
+        assert_eq!(
+            foldint(Op::Sar, false, &Con::int(-16), &Con::int(34)),
+            Some(Con::int(-4))
+        );
+        assert_eq!(
+            foldint(Op::Shr, false, &Con::int(-16), &Con::int(2)),
+            Some(Con::int(0x3fff_fffc))
+        );
+        assert_eq!(
+            foldint(Op::Shl, true, &Con::int(1), &Con::int(65)),
+            Some(Con::int(2))
+        );
+        assert_eq!(
+            foldint(Op::Extsb, true, &Con::int(0x80), &Con::int(0)),
+            Some(Con::int(-128))
+        );
+        assert_eq!(
+            foldint(Op::Extub, true, &Con::int(-1), &Con::int(0)),
+            Some(Con::int(0xff))
+        );
+        assert_eq!(
+            foldint(Op::Extsh, true, &Con::int(0x8000), &Con::int(0)),
+            Some(Con::int(-32768))
+        );
+        assert_eq!(
+            foldint(Op::Extuh, true, &Con::int(-1), &Con::int(0)),
+            Some(Con::int(0xffff))
+        );
+        assert_eq!(
+            foldint(
+                Op::Extsw,
+                true,
+                &Con::int(0x8000_0000u64 as i64),
+                &Con::int(0)
+            ),
+            Some(Con::int(-2_147_483_648))
+        );
+        assert_eq!(
+            foldint(Op::Extuw, true, &Con::int(-1), &Con::int(0)),
+            Some(Con::int(0xffff_ffff))
+        );
+
+        assert_eq!(foldint(Op::Div, false, &Con::int(10), &Con::int(0)), None);
+        assert_eq!(foldint(Op::Rem, false, &Con::int(10), &Con::int(0)), None);
+        assert_eq!(foldint(Op::Udiv, true, &Con::int(10), &Con::int(0)), None);
+        assert_eq!(foldint(Op::Urem, true, &Con::int(10), &Con::int(0)), None);
+        assert_eq!(
+            foldint(Op::Div, false, &Con::int(i32::MIN as i64), &Con::int(-1)),
+            None
+        );
+        assert_eq!(
+            foldint(Op::Rem, false, &Con::int(i32::MIN as i64), &Con::int(-1)),
+            None
+        );
+        assert_eq!(
+            foldint(Op::Div, true, &Con::int(i64::MIN), &Con::int(-1)),
+            None
+        );
+        assert_eq!(
+            foldint(Op::Rem, true, &Con::int(i64::MIN), &Con::int(-1)),
+            None
+        );
+
+        assert_eq!(
+            foldint(Op::Csltw, false, &Con::int(-1), &Con::int(1)),
+            Some(Con::int(1))
+        );
+        assert_eq!(
+            foldint(Op::Cultw, false, &Con::int(-1), &Con::int(1)),
+            Some(Con::int(0))
+        );
+        assert_eq!(
+            foldint(Op::Cuod, false, &Con::double(f64::NAN), &Con::double(1.0)),
+            Some(Con::int(1))
+        );
+        assert_eq!(
+            foldint(Op::Cod, false, &Con::double(f64::NAN), &Con::double(1.0)),
+            Some(Con::int(0))
+        );
+        assert_eq!(
+            foldint(Op::Clts, false, &Con::single(1.5), &Con::single(2.5)),
+            Some(Con::int(1))
+        );
+        assert_eq!(
+            foldint(Op::Dtosi, true, &Con::double(-42.75), &Con::int(0)),
+            Some(Con::int(-42))
+        );
+        assert_eq!(
+            foldint(Op::Stoui, false, &Con::single(42.25), &Con::int(0)),
+            Some(Con::int(42))
+        );
+
+        let f_add = opfold(
+            Op::Add,
+            ValCls::Kd,
+            &Con::double(1.5),
+            &Con::double(2.25),
+            &mut fn_,
+        )
+        .unwrap();
+        let f_cid = f_add.as_con().unwrap();
+        assert_eq!(
+            fn_.cons[f_cid],
+            Con::Bits {
+                bits: 3.75f64.to_bits(),
+                flt: FloatKind::Double,
+            }
+        );
+
+        let s_trunc = opfold(
+            Op::Truncd,
+            ValCls::Ks,
+            &Con::double(3.5),
+            &Con::int(0),
+            &mut fn_,
+        )
+        .unwrap();
+        assert_eq!(
+            fn_.cons[s_trunc.as_con().unwrap()],
+            Con::Bits {
+                bits: 3.5f32.to_bits() as u64,
+                flt: FloatKind::Single,
+            }
+        );
+
+        let sym_a = Sym {
+            kind: SymKind::Glo,
+            id: SymId(1),
+        };
+        let sym_b = Sym {
+            kind: SymKind::Glo,
+            id: SymId(2),
+        };
+        assert_eq!(
+            foldint(Op::Add, true, &Con::addr(sym_a, 8), &Con::int(4)),
+            Some(Con::addr(sym_a, 12))
+        );
+        assert_eq!(
+            foldint(Op::Add, true, &Con::int(4), &Con::addr(sym_a, 8)),
+            Some(Con::addr(sym_a, 12))
+        );
+        assert_eq!(
+            foldint(Op::Sub, true, &Con::addr(sym_a, 20), &Con::addr(sym_a, 8)),
+            Some(Con::int(12))
+        );
+        assert_eq!(
+            foldint(Op::Sub, true, &Con::addr(sym_a, 20), &Con::addr(sym_b, 8)),
+            None
+        );
+        assert_eq!(
+            foldint(Op::Add, true, &Con::addr(sym_a, 4), &Con::addr(sym_a, 8)),
+            None
+        );
+
+        let err = opfold(
+            Op::Add,
+            ValCls::Kd,
+            &Con::addr(sym_a, 0),
+            &Con::double(1.0),
+            &mut fn_,
+        )
+        .unwrap_err();
+        match err {
+            CompileError::InvalidInput { context, message } => {
+                assert_eq!(context, "fold");
+                assert_eq!(message, "invalid address operand for 'add'");
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+
+        let c_hi = Ref::Con(fn_.get_con(-1));
+        let c_one = Ref::Con(fn_.get_con(1));
+        let ins_w = Ins::new(Op::Add, ValCls::Kw, dst, c_hi, c_one);
+        let folded_w = foldref(&mut fn_, &ins_w).unwrap();
+        assert_eq!(fn_.cons[folded_w.as_con().unwrap()], Con::int(0));
+
+        let ins_neg_w = Ins::new(Op::Neg, ValCls::Kw, dst, c_one, Ref::None);
+        let folded_neg_w = foldref(&mut fn_, &ins_neg_w).unwrap();
+        assert_eq!(
+            fn_.cons[folded_neg_w.as_con().unwrap()],
+            Con::int(0xffff_ffff)
+        );
+    }
+
+    #[test]
+    fn copy_dr3_1_skips_tombstoned_phis_and_handles_copyref_and_narrowpars() {
+        let mut fn_ = make_fn("copy_dr3_1");
+        let b_start = fn_.blks.push(Blk::new("start"));
+        let b_then = fn_.blks.push(Blk::new("then"));
+        let b_else = fn_.blks.push(Blk::new("else"));
+        let b_join = fn_.blks.push(Blk::new("join"));
+        fn_.start = b_start;
+
+        let cond_raw = add_named_tmp(&mut fn_, "cond_raw", Cls::Kw);
+        let cond = add_named_tmp(&mut fn_, "cond", Cls::Kw);
+        let a = add_named_tmp(&mut fn_, "a", Cls::Kw);
+        let b = add_named_tmp(&mut fn_, "b", Cls::Kw);
+        let p_active = add_named_tmp(&mut fn_, "p_active", Cls::Kw);
+        let p_dup = add_named_tmp(&mut fn_, "p_dup", Cls::Kw);
+        let p_bool = add_named_tmp(&mut fn_, "p_bool", Cls::Kw);
+        let c0 = Ref::Con(fn_.get_con(0));
+        let c1 = Ref::Con(fn_.get_con(1));
+
+        fn_.blks[b_start].ins = vec![
+            Ins::new(
+                Op::Par,
+                ValCls::Kw,
+                Ref::Tmp(cond_raw),
+                Ref::None,
+                Ref::None,
+            ),
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(a), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(b), Ref::None, Ref::None),
+            Ins::new(Op::Cnew, ValCls::Kw, Ref::Tmp(cond), Ref::Tmp(cond_raw), c0),
+        ];
+        fn_.blks[b_start].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(cond));
+        fn_.blks[b_start].s1 = Some(b_then);
+        fn_.blks[b_start].s2 = Some(b_else);
+
+        fn_.blks[b_then].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_then].s1 = Some(b_join);
+
+        fn_.blks[b_else].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_else].s1 = Some(b_join);
+
+        fn_.blks[b_join].phis = vec![
+            Phi {
+                to: Ref::None,
+                cls: ValCls::Kw,
+                args: vec![(b_then, Ref::Tmp(a)), (b_else, Ref::Tmp(b))],
+            },
+            Phi {
+                to: Ref::Tmp(p_active),
+                cls: ValCls::Kw,
+                args: vec![(b_then, Ref::Tmp(a)), (b_else, Ref::Tmp(b))],
+            },
+            Phi {
+                to: Ref::Tmp(p_dup),
+                cls: ValCls::Kw,
+                args: vec![(b_then, Ref::Tmp(a)), (b_else, Ref::Tmp(b))],
+            },
+            Phi {
+                to: Ref::None,
+                cls: ValCls::Kw,
+                args: vec![(b_then, c1), (b_else, c0)],
+            },
+            Phi {
+                to: Ref::Tmp(p_bool),
+                cls: ValCls::Kw,
+                args: vec![(b_then, c1), (b_else, c0)],
+            },
+        ];
+        fn_.blks[b_join].jmp = Jmp::new(JmpKind::Retw, Ref::Tmp(p_bool));
+
+        let cfg = fillcfg(&mut fn_, None);
+        let dom = filldom(&fn_, &cfg);
+        let uses = filluse(&mut fn_, &cfg);
+        let con01 = [c0, c1];
+
+        assert_eq!(phicopyref(&fn_, b_join, 1, &dom, &uses, con01), Ref::None);
+        assert_eq!(
+            phicopyref(&fn_, b_join, 2, &dom, &uses, con01),
+            Ref::Tmp(p_active)
+        );
+        assert_eq!(
+            phicopyref(&fn_, b_join, 4, &dom, &uses, con01),
+            Ref::Tmp(cond)
+        );
+
+        let add0 = Ins::new(Op::Add, ValCls::Kw, Ref::Tmp(p_dup), Ref::Tmp(a), c0);
+        assert_eq!(
+            copyref(&fn_, b_join, &add0, &dom, &uses, con01),
+            Ref::Tmp(a)
+        );
+
+        let mul1 = Ins::new(Op::Mul, ValCls::Kw, Ref::Tmp(p_dup), Ref::Tmp(a), c1);
+        assert_eq!(
+            copyref(&fn_, b_join, &mul1, &dom, &uses, con01),
+            Ref::Tmp(a)
+        );
+
+        let idem = Ins::new(
+            Op::And,
+            ValCls::Kw,
+            Ref::Tmp(p_dup),
+            Ref::Tmp(a),
+            Ref::Tmp(a),
+        );
+        assert_eq!(
+            copyref(&fn_, b_join, &idem, &dom, &uses, con01),
+            Ref::Tmp(a)
+        );
+
+        let self_eq = Ins::new(
+            Op::Ceqw,
+            ValCls::Kw,
+            Ref::Tmp(p_dup),
+            Ref::Tmp(a),
+            Ref::Tmp(a),
+        );
+        assert_eq!(copyref(&fn_, b_join, &self_eq, &dom, &uses, con01), c1);
+
+        let mut loop_fn = make_fn("narrowpars_test");
+        let lb_start = loop_fn.blks.push(Blk::new("start"));
+        let lb_hdr = loop_fn.blks.push(Blk::new("hdr"));
+        let lb_exit = loop_fn.blks.push(Blk::new("exit"));
+        loop_fn.start = lb_start;
+
+        let par_b = add_named_tmp(&mut loop_fn, "par_b", Cls::Kw);
+        let masked = add_named_tmp(&mut loop_fn, "masked", Cls::Kw);
+        let c_ff = Ref::Con(loop_fn.get_con(0xff));
+
+        loop_fn.blks[lb_start].ins = vec![Ins::new(
+            Op::Par,
+            ValCls::Kw,
+            Ref::Tmp(par_b),
+            Ref::None,
+            Ref::None,
+        )];
+        loop_fn.blks[lb_start].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        loop_fn.blks[lb_start].s1 = Some(lb_hdr);
+
+        loop_fn.blks[lb_hdr].ins = vec![Ins::new(
+            Op::And,
+            ValCls::Kw,
+            Ref::Tmp(masked),
+            Ref::Tmp(par_b),
+            c_ff,
+        )];
+        loop_fn.blks[lb_hdr].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(masked));
+        loop_fn.blks[lb_hdr].s1 = Some(lb_hdr);
+        loop_fn.blks[lb_hdr].s2 = Some(lb_exit);
+
+        loop_fn.blks[lb_exit].jmp = Jmp::new(JmpKind::Retw, Ref::Tmp(masked));
+
+        let lcfg = fillcfg(&mut loop_fn, None);
+        let lloops = fillloop(&loop_fn, &lcfg);
+        let luses = filluse(&mut loop_fn, &lcfg);
+        narrowpars(&mut loop_fn, &lloops, &luses);
+
+        let vw_tmp = loop_fn.blks[lb_start].ins[0].to;
+        assert_eq!(
+            loop_fn.blks[lb_start].ins,
+            vec![
+                Ins::new(Op::Par, ValCls::Kw, vw_tmp, Ref::None, Ref::None),
+                Ins::new(Op::Extub, ValCls::Kw, Ref::Tmp(par_b), vw_tmp, Ref::None),
+            ]
+        );
+    }
+
+    #[test]
+    fn gvn_and_gcm_cse_hoisting_phi_compaction_and_ssa_preservation() {
+        let mut fn_ = make_fn("gvn_gcm_cse");
+        let b_start = fn_.blks.push(Blk::new("start"));
+        let b_dead = fn_.blks.push(Blk::new("dead_branch"));
+        let b_live = fn_.blks.push(Blk::new("live_branch"));
+        let b_join = fn_.blks.push(Blk::new("join"));
+        fn_.start = b_start;
+
+        let x = add_named_tmp(&mut fn_, "x", Cls::Kw);
+        let y = add_named_tmp(&mut fn_, "y", Cls::Kw);
+        let k_true = add_named_tmp(&mut fn_, "k_true", Cls::Kw);
+        let d_sum = add_named_tmp(&mut fn_, "d_sum", Cls::Kw);
+        let l_sum = add_named_tmp(&mut fn_, "l_sum", Cls::Kw);
+        let j_sum = add_named_tmp(&mut fn_, "j_sum", Cls::Kw);
+        let p_same = add_named_tmp(&mut fn_, "p_same", Cls::Kw);
+        let p_live = add_named_tmp(&mut fn_, "p_live", Cls::Kw);
+        let p_dup = add_named_tmp(&mut fn_, "p_dup", Cls::Kw);
+        let out = add_named_tmp(&mut fn_, "out", Cls::Kw);
+
+        let c5 = Ref::Con(fn_.get_con(5));
+        let c10 = Ref::Con(fn_.get_con(10));
+
+        fn_.blks[b_start].ins = vec![
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(x), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(y), Ref::None, Ref::None),
+            Ins::new(Op::Ceqw, ValCls::Kw, Ref::Tmp(k_true), c5, c5),
+        ];
+        fn_.blks[b_start].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(k_true));
+        fn_.blks[b_start].s1 = Some(b_live);
+        fn_.blks[b_start].s2 = Some(b_dead);
+
+        fn_.blks[b_dead].ins = vec![Ins::new(
+            Op::Add,
+            ValCls::Kw,
+            Ref::Tmp(d_sum),
+            Ref::Tmp(x),
+            Ref::Tmp(y),
+        )];
+        fn_.blks[b_dead].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_dead].s1 = Some(b_join);
+
+        fn_.blks[b_live].ins = vec![Ins::new(
+            Op::Add,
+            ValCls::Kw,
+            Ref::Tmp(l_sum),
+            Ref::Tmp(y),
+            Ref::Tmp(x),
+        )];
+        fn_.blks[b_live].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_live].s1 = Some(b_join);
+
+        fn_.blks[b_join].phis = vec![
+            Phi {
+                to: Ref::Tmp(p_same),
+                cls: ValCls::Kw,
+                args: vec![(b_dead, c10), (b_live, c10)],
+            },
+            Phi {
+                to: Ref::Tmp(p_live),
+                cls: ValCls::Kw,
+                args: vec![(b_dead, Ref::Tmp(d_sum)), (b_live, Ref::Tmp(l_sum))],
+            },
+            Phi {
+                to: Ref::Tmp(p_dup),
+                cls: ValCls::Kw,
+                args: vec![(b_dead, Ref::Tmp(d_sum)), (b_live, Ref::Tmp(l_sum))],
+            },
+        ];
+        fn_.blks[b_join].ins = vec![
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(j_sum),
+                Ref::Tmp(p_live),
+                Ref::Tmp(p_dup),
+            ),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(out),
+                Ref::Tmp(j_sum),
+                Ref::Tmp(p_same),
+            ),
+        ];
+        fn_.blks[b_join].jmp = Jmp::new(JmpKind::Retw, Ref::Tmp(out));
+
+        let cfg0 = fillcfg(&mut fn_, None);
+        assert_eq!(fn_.rpo, vec![b_start, b_dead, b_live, b_join]);
+        let dom0 = filldom(&fn_, &cfg0);
+        let mut uses0 = filluse(&mut fn_, &cfg0);
+        ssacheck(&fn_, &cfg0, &dom0, &uses0).unwrap();
+
+        let interner = StringInterner::new();
+        let mut gvn_dbg_buf = Vec::new();
+        {
+            let mut dbg = DebugCtx {
+                flags: DebugFlags::G,
+                interner: &interner,
+                out: &mut gvn_dbg_buf,
+            };
+            gvn(&mut fn_, &cfg0, &dom0, &mut uses0, Some(&mut dbg)).unwrap();
+        }
+
+        assert_eq!(fn_.rpo, vec![b_start, b_live, b_join]);
+        assert_eq!(fn_.blks[b_dead].rpo_id, None);
+        assert_eq!(fn_.blks[b_join].phis, vec![]);
+        assert_eq!(
+            fn_.blks[b_start].ins,
+            vec![
+                Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(x), Ref::None, Ref::None),
+                Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(y), Ref::None, Ref::None),
+                Ins::nop(),
+                Ins::new(
+                    Op::Add,
+                    ValCls::Kw,
+                    Ref::Tmp(d_sum),
+                    Ref::Tmp(x),
+                    Ref::Tmp(y)
+                ),
+            ]
+        );
+
+        let mut expected_gvn_dbg = Vec::new();
+        writeln!(&mut expected_gvn_dbg, "\n> After GVN:").unwrap();
+        print_fn(&fn_, &interner, &mut expected_gvn_dbg).unwrap();
+        assert_eq!(
+            String::from_utf8(gvn_dbg_buf).unwrap(),
+            String::from_utf8(expected_gvn_dbg).unwrap()
+        );
+
+        let mut cfg1 = fillcfg(&mut fn_, None);
+        simplcfg(&mut fn_, &mut cfg1, None);
+        let mut uses1 = filluse(&mut fn_, &cfg1);
+        let dom1 = filldom(&fn_, &cfg1);
+
+        let mut gcm_dbg_buf = Vec::new();
+        {
+            let mut dbg = DebugCtx {
+                flags: DebugFlags::G,
+                interner: &interner,
+                out: &mut gcm_dbg_buf,
+            };
+            gcm(&mut fn_, &cfg1, &dom1, &mut uses1, Some(&mut dbg));
+        }
+
+        let uses2 = filluse(&mut fn_, &cfg1);
+        ssacheck(&fn_, &cfg1, &dom1, &uses2).unwrap();
+
+        assert_eq!(fn_.rpo, vec![b_start]);
+        assert_eq!(
+            fn_.blks[b_start].ins,
+            vec![
+                Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(x), Ref::None, Ref::None),
+                Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(y), Ref::None, Ref::None),
+                Ins::new(
+                    Op::Add,
+                    ValCls::Kw,
+                    Ref::Tmp(d_sum),
+                    Ref::Tmp(x),
+                    Ref::Tmp(y)
+                ),
+                Ins::new(
+                    Op::Add,
+                    ValCls::Kw,
+                    Ref::Tmp(j_sum),
+                    Ref::Tmp(d_sum),
+                    Ref::Tmp(d_sum),
+                ),
+                Ins::new(Op::Add, ValCls::Kw, Ref::Tmp(out), Ref::Tmp(j_sum), c10),
+            ]
+        );
+        assert_eq!(
+            [
+                pinned(&Ins::new(
+                    Op::Div,
+                    ValCls::Kw,
+                    Ref::Tmp(out),
+                    Ref::Tmp(x),
+                    Ref::Tmp(y),
+                )),
+                pinned(&Ins::new(
+                    Op::Div,
+                    ValCls::Kd,
+                    Ref::Tmp(out),
+                    Ref::Tmp(x),
+                    Ref::Tmp(y),
+                )),
+                pinned(&Ins::new(
+                    Op::Add,
+                    ValCls::Kw,
+                    Ref::Tmp(out),
+                    Ref::Tmp(x),
+                    Ref::Tmp(y),
+                )),
+                pinned(&Ins::new(
+                    Op::Load,
+                    ValCls::Kw,
+                    Ref::Tmp(out),
+                    Ref::Tmp(x),
+                    Ref::None,
+                )),
+            ],
+            [true, false, false, true]
+        );
+
+        let mut expected_gcm_dbg = Vec::new();
+        writeln!(&mut expected_gcm_dbg, "\n> After GCM:").unwrap();
+        print_fn(&fn_, &interner, &mut expected_gcm_dbg).unwrap();
+        assert_eq!(
+            String::from_utf8(gcm_dbg_buf).unwrap(),
+            String::from_utf8(expected_gcm_dbg).unwrap()
+        );
+
+        let mut lfn = make_fn("gcm_licm_and_dead_phi");
+        let lb_start = lfn.blks.push(Blk::new("start"));
+        let lb_hdr = lfn.blks.push(Blk::new("hdr"));
+        let lb_body = lfn.blks.push(Blk::new("body"));
+        let lb_exit = lfn.blks.push(Blk::new("exit"));
+        lfn.start = lb_start;
+
+        let pa = add_named_tmp(&mut lfn, "a", Cls::Kw);
+        let pb = add_named_tmp(&mut lfn, "b", Cls::Kw);
+        let pn = add_named_tmp(&mut lfn, "n", Cls::Kw);
+        let acc = add_named_tmp(&mut lfn, "acc", Cls::Kw);
+        let idx = add_named_tmp(&mut lfn, "idx", Cls::Kw);
+        let dead_phi = add_named_tmp(&mut lfn, "dead_phi", Cls::Kw);
+        let inv = add_named_tmp(&mut lfn, "inv", Cls::Kw);
+        let acc_next = add_named_tmp(&mut lfn, "acc_next", Cls::Kw);
+        let idx_next = add_named_tmp(&mut lfn, "idx_next", Cls::Kw);
+        let cmp = add_named_tmp(&mut lfn, "cmp", Cls::Kw);
+        let c0 = Ref::Con(lfn.get_con(0));
+        let c1 = Ref::Con(lfn.get_con(1));
+
+        lfn.blks[lb_start].ins = vec![
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(pa), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(pb), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(pn), Ref::None, Ref::None),
+        ];
+        lfn.blks[lb_start].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        lfn.blks[lb_start].s1 = Some(lb_hdr);
+
+        lfn.blks[lb_hdr].phis = vec![
+            Phi {
+                to: Ref::Tmp(dead_phi),
+                cls: ValCls::Kw,
+                args: vec![(lb_start, c0), (lb_body, Ref::Tmp(idx))],
+            },
+            Phi {
+                to: Ref::Tmp(acc),
+                cls: ValCls::Kw,
+                args: vec![(lb_start, c0), (lb_body, Ref::Tmp(acc_next))],
+            },
+            Phi {
+                to: Ref::Tmp(idx),
+                cls: ValCls::Kw,
+                args: vec![(lb_start, c0), (lb_body, Ref::Tmp(idx_next))],
+            },
+        ];
+        lfn.blks[lb_hdr].ins = vec![Ins::new(
+            Op::Csltw,
+            ValCls::Kw,
+            Ref::Tmp(cmp),
+            Ref::Tmp(idx),
+            Ref::Tmp(pn),
+        )];
+        lfn.blks[lb_hdr].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(cmp));
+        lfn.blks[lb_hdr].s1 = Some(lb_body);
+        lfn.blks[lb_hdr].s2 = Some(lb_exit);
+
+        lfn.blks[lb_body].ins = vec![
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(inv),
+                Ref::Tmp(pa),
+                Ref::Tmp(pb),
+            ),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(acc_next),
+                Ref::Tmp(acc),
+                Ref::Tmp(inv),
+            ),
+            Ins::new(Op::Add, ValCls::Kw, Ref::Tmp(idx_next), Ref::Tmp(idx), c1),
+        ];
+        lfn.blks[lb_body].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        lfn.blks[lb_body].s1 = Some(lb_hdr);
+
+        lfn.blks[lb_exit].jmp = Jmp::new(JmpKind::Retw, Ref::Tmp(acc));
+
+        let lcfg = fillcfg(&mut lfn, None);
+        let ldom = filldom(&lfn, &lcfg);
+        let mut luses = filluse(&mut lfn, &lcfg);
+        ssacheck(&lfn, &lcfg, &ldom, &luses).unwrap();
+
+        gcm(&mut lfn, &lcfg, &ldom, &mut luses, None);
+        let luses_post = filluse(&mut lfn, &lcfg);
+        ssacheck(&lfn, &lcfg, &ldom, &luses_post).unwrap();
+
+        assert_eq!(
+            lfn.blks[lb_start].ins,
+            vec![
+                Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(pa), Ref::None, Ref::None),
+                Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(pb), Ref::None, Ref::None),
+                Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(pn), Ref::None, Ref::None),
+                Ins::new(
+                    Op::Add,
+                    ValCls::Kw,
+                    Ref::Tmp(inv),
+                    Ref::Tmp(pa),
+                    Ref::Tmp(pb)
+                ),
+            ]
+        );
+        assert_eq!(
+            lfn.blks[lb_hdr].phis,
+            vec![
+                Phi {
+                    to: Ref::Tmp(acc),
+                    cls: ValCls::Kw,
+                    args: vec![(lb_start, c0), (lb_body, Ref::Tmp(acc_next))],
+                },
+                Phi {
+                    to: Ref::Tmp(idx),
+                    cls: ValCls::Kw,
+                    args: vec![(lb_start, c0), (lb_body, Ref::Tmp(idx_next))],
+                },
+            ]
+        );
+        assert_eq!(
+            lfn.blks[lb_body].ins,
+            vec![
+                Ins::new(
+                    Op::Add,
+                    ValCls::Kw,
+                    Ref::Tmp(acc_next),
+                    Ref::Tmp(acc),
+                    Ref::Tmp(inv),
+                ),
+                Ins::new(Op::Add, ValCls::Kw, Ref::Tmp(idx_next), Ref::Tmp(idx), c1),
+            ]
+        );
+    }
+
+    #[test]
+    fn gvn_assoccon_zeroval_propjnz0_and_gcm_restores_broken_ssa_and_sinks_cheap_load_addr() {
+        let mut fn_ = make_fn("gvn_ssa_restore");
+        let b_start = fn_.blks.push(Blk::new("start"));
+        let b_mid = fn_.blks.push(Blk::new("mid"));
+        let b_dead = fn_.blks.push(Blk::new("dead"));
+        let b_live = fn_.blks.push(Blk::new("live"));
+        let b_join = fn_.blks.push(Blk::new("join"));
+        let b_join_nz = fn_.blks.push(Blk::new("join_nz"));
+        let b_join_z = fn_.blks.push(Blk::new("join_z"));
+        fn_.start = b_start;
+
+        let p = add_named_tmp(&mut fn_, "p", Cls::Kw);
+        let base = add_named_tmp(&mut fn_, "base", Cls::Kl);
+        let cond = add_named_tmp(&mut fn_, "cond", Cls::Kw);
+        let ptr_off = add_named_tmp(&mut fn_, "ptr_off", Cls::Kl);
+        let t1 = add_named_tmp(&mut fn_, "t1", Cls::Kw);
+        let t2 = add_named_tmp(&mut fn_, "t2", Cls::Kw);
+        let mid_ld = add_named_tmp(&mut fn_, "mid_ld", Cls::Kw);
+        let k_true = add_named_tmp(&mut fn_, "k_true", Cls::Kw);
+        let d_add = add_named_tmp(&mut fn_, "d_add", Cls::Kw);
+        let l_add = add_named_tmp(&mut fn_, "l_add", Cls::Kw);
+        let loaded = add_named_tmp(&mut fn_, "loaded", Cls::Kw);
+        let dead_ld = add_named_tmp(&mut fn_, "dead_ld", Cls::Kw);
+        let z_chk = add_named_tmp(&mut fn_, "z_chk", Cls::Kw);
+        let nz_chk = add_named_tmp(&mut fn_, "nz_chk", Cls::Kw);
+        let sum1 = add_named_tmp(&mut fn_, "sum1", Cls::Kw);
+        let out = add_named_tmp(&mut fn_, "out", Cls::Kw);
+
+        let c0 = Ref::Con(fn_.get_con(0));
+        let c1 = Ref::Con(fn_.get_con(1));
+        let c3 = Ref::Con(fn_.get_con(3));
+        let c4 = Ref::Con(fn_.get_con(4));
+        let c5 = Ref::Con(fn_.get_con(5));
+        let c8 = Ref::Con(fn_.get_con(8));
+
+        fn_.blks[b_start].ins = vec![
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(p), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kl, Ref::Tmp(base), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(cond), Ref::None, Ref::None),
+            Ins::new(Op::Add, ValCls::Kl, Ref::Tmp(ptr_off), Ref::Tmp(base), c8),
+        ];
+        fn_.blks[b_start].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(cond));
+        fn_.blks[b_start].s1 = Some(b_join);
+        fn_.blks[b_start].s2 = Some(b_mid);
+
+        fn_.blks[b_mid].ins = vec![
+            Ins::new(Op::Add, ValCls::Kw, Ref::Tmp(t1), Ref::Tmp(p), c5),
+            Ins::new(Op::Add, ValCls::Kw, Ref::Tmp(t2), Ref::Tmp(t1), c3),
+            Ins::new(
+                Op::Loadsw,
+                ValCls::Kw,
+                Ref::Tmp(mid_ld),
+                Ref::Tmp(base),
+                Ref::None,
+            ),
+            Ins::new(Op::Ceqw, ValCls::Kw, Ref::Tmp(z_chk), Ref::Tmp(cond), c0),
+            Ins::new(Op::Ceqw, ValCls::Kw, Ref::Tmp(k_true), c4, c4),
+        ];
+        fn_.blks[b_mid].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(k_true));
+        fn_.blks[b_mid].s1 = Some(b_live);
+        fn_.blks[b_mid].s2 = Some(b_dead);
+
+        fn_.blks[b_dead].ins = vec![Ins::new(
+            Op::Add,
+            ValCls::Kw,
+            Ref::Tmp(d_add),
+            Ref::Tmp(mid_ld),
+            Ref::Tmp(z_chk),
+        )];
+        fn_.blks[b_dead].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_dead].s1 = Some(b_live);
+
+        fn_.blks[b_live].ins = vec![
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(l_add),
+                Ref::Tmp(mid_ld),
+                Ref::Tmp(z_chk),
+            ),
+            Ins::new(
+                Op::Loadsw,
+                ValCls::Kw,
+                Ref::Tmp(dead_ld),
+                Ref::Tmp(ptr_off),
+                Ref::None,
+            ),
+            Ins::new(
+                Op::Loadsw,
+                ValCls::Kw,
+                Ref::Tmp(loaded),
+                Ref::Tmp(ptr_off),
+                Ref::None,
+            ),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(sum1),
+                Ref::Tmp(l_add),
+                Ref::Tmp(t2),
+            ),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(out),
+                Ref::Tmp(sum1),
+                Ref::Tmp(loaded),
+            ),
+        ];
+        fn_.blks[b_live].jmp = Jmp::new(JmpKind::Retw, Ref::Tmp(out));
+
+        // Non-zero branch (`s1` of `b_start`): `propjnz0` does not rewrite `%cond`, so
+        // `ceqw %cond, 0` folds to `0` via `copyref -> zeroval`, and the redundant
+        // `jnz %cond, @join_nz, @join_z` folds to `jmp @join_nz` via `dedupjmp -> zeroval`.
+        fn_.blks[b_join].ins = vec![Ins::new(
+            Op::Ceqw,
+            ValCls::Kw,
+            Ref::Tmp(nz_chk),
+            Ref::Tmp(cond),
+            c0,
+        )];
+        fn_.blks[b_join].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(cond));
+        fn_.blks[b_join].s1 = Some(b_join_nz);
+        fn_.blks[b_join].s2 = Some(b_join_z);
+
+        fn_.blks[b_join_nz].ins = vec![Ins::new(
+            Op::Storew,
+            ValCls::Kw,
+            Ref::None,
+            Ref::Tmp(nz_chk),
+            Ref::Tmp(base),
+        )];
+        fn_.blks[b_join_nz].jmp = Jmp::new(JmpKind::Retl, Ref::Tmp(ptr_off));
+
+        fn_.blks[b_join_z].jmp = Jmp::new(JmpKind::Retl, Ref::Tmp(base));
+
+        let cfg0 = fillcfg(&mut fn_, None);
+        let dom0 = filldom(&fn_, &cfg0);
+        let mut uses0 = filluse(&mut fn_, &cfg0);
+        ssacheck(&fn_, &cfg0, &dom0, &uses0).unwrap();
+
+        let zv_start = zeroval(&fn_, b_start, Ref::Tmp(cond), Cls::Kw, &dom0, &uses0);
+        let zv_join = zeroval(&fn_, b_join, Ref::Tmp(cond), Cls::Kw, &dom0, &uses0);
+        let zv_mid = zeroval(&fn_, b_mid, Ref::Tmp(cond), Cls::Kw, &dom0, &uses0);
+
+        gvn(&mut fn_, &cfg0, &dom0, &mut uses0, None).unwrap();
+
+        assert_eq!(fn_.blks[b_join_z].rpo_id, None);
+        assert_eq!(fn_.blks[b_join].jmp, Jmp::new(JmpKind::Jmp, Ref::None));
+        assert_eq!(fn_.blks[b_join].s1, Some(b_join_nz));
+        assert_eq!(fn_.blks[b_join].s2, None);
+        assert_eq!(
+            fn_.blks[b_join_nz].ins,
+            vec![Ins::new(
+                Op::Storew,
+                ValCls::Kw,
+                Ref::None,
+                c0,
+                Ref::Tmp(base),
+            )]
+        );
+
+        let cfg_mid = fillcfg(&mut fn_, None);
+        let dom_mid = filldom(&fn_, &cfg_mid);
+        let uses_mid = filluse(&mut fn_, &cfg_mid);
+        match ssacheck(&fn_, &cfg_mid, &dom_mid, &uses_mid).unwrap_err() {
+            CompileError::InvalidInput { context, message } => {
+                assert_eq!(context, "gvn_ssa_restore");
+                assert_eq!(message, "ssa temporary %mid_ld is used undefined in @start");
+            }
+            other => panic!("expected InvalidInput SSA violation after gvn, got {other:?}"),
+        }
+
+        let mut cfg1 = cfg_mid;
+        simplcfg(&mut fn_, &mut cfg1, None);
+        let mut uses1 = filluse(&mut fn_, &cfg1);
+        let dom1 = filldom(&fn_, &cfg1);
+        let next_tid = fn_.tmps.len() as u32;
+        gcm(&mut fn_, &cfg1, &dom1, &mut uses1, None);
+        let uses2 = filluse(&mut fn_, &cfg1);
+        ssacheck(&fn_, &cfg1, &dom1, &uses2).unwrap();
+
+        assert_eq!(fn_.rpo, vec![b_start, b_mid, b_join]);
+        let snk_ptr = Ref::Tmp(qbe_ir::TmpId(next_tid));
+        let snk_join = Ref::Tmp(qbe_ir::TmpId(next_tid + 1));
+        assert_eq!(
+            fn_.blks[b_mid].ins,
+            vec![
+                Ins::new(Op::Add, ValCls::Kw, Ref::Tmp(t2), Ref::Tmp(p), c8),
+                Ins::new(
+                    Op::Loadsw,
+                    ValCls::Kw,
+                    Ref::Tmp(mid_ld),
+                    Ref::Tmp(base),
+                    Ref::None,
+                ),
+                Ins::new(Op::Add, ValCls::Kl, snk_ptr, Ref::Tmp(base), c8),
+                Ins::new(Op::Loadsw, ValCls::Kw, Ref::Tmp(loaded), snk_ptr, Ref::None,),
+                Ins::new(Op::Add, ValCls::Kw, Ref::Tmp(d_add), Ref::Tmp(mid_ld), c1),
+                Ins::new(
+                    Op::Add,
+                    ValCls::Kw,
+                    Ref::Tmp(sum1),
+                    Ref::Tmp(t2),
+                    Ref::Tmp(d_add),
+                ),
+                Ins::new(
+                    Op::Add,
+                    ValCls::Kw,
+                    Ref::Tmp(out),
+                    Ref::Tmp(loaded),
+                    Ref::Tmp(sum1),
+                ),
+            ]
+        );
+        assert_eq!(
+            fn_.blks[b_join].ins,
+            vec![
+                Ins::new(Op::Storew, ValCls::Kw, Ref::None, c0, Ref::Tmp(base)),
+                Ins::new(Op::Add, ValCls::Kl, snk_join, Ref::Tmp(base), c8),
+            ]
+        );
+        assert_eq!(fn_.blks[b_join].jmp, Jmp::new(JmpKind::Retl, snk_join));
+        assert_eq!(zv_start, None);
+        assert_eq!(zv_join, Some(false));
+        assert_eq!(zv_mid, Some(true));
+    }
+
+    #[test]
+    fn ifconvert_emits_sel0_sel1_updates_preds_and_skips_ineligible_diamonds() {
+        let mut fn_ = make_fn("ifopt_test");
+        let b_start = fn_.blks.push(Blk::new("start"));
+        let b_then = fn_.blks.push(Blk::new("then"));
+        let b_else = fn_.blks.push(Blk::new("else"));
+        let b_join = fn_.blks.push(Blk::new("join"));
+        let b_t2 = fn_.blks.push(Blk::new("t2"));
+        let b_e2 = fn_.blks.push(Blk::new("e2"));
+        let b_end = fn_.blks.push(Blk::new("end"));
+        fn_.start = b_start;
+
+        let cond = add_named_tmp(&mut fn_, "cond", Cls::Kw);
+        let x = add_named_tmp(&mut fn_, "x", Cls::Kw);
+        let ptr = add_named_tmp(&mut fn_, "ptr", Cls::Kl);
+        let t_val = add_named_tmp(&mut fn_, "t_val", Cls::Kw);
+        let e_val = add_named_tmp(&mut fn_, "e_val", Cls::Kw);
+        let sel_w = add_named_tmp(&mut fn_, "sel_w", Cls::Kw);
+        let sel_l = add_named_tmp(&mut fn_, "sel_l", Cls::Kl);
+        let loaded = add_named_tmp(&mut fn_, "loaded", Cls::Kw);
+        let out = add_named_tmp(&mut fn_, "out", Cls::Kw);
+        let c1 = Ref::Con(fn_.get_con(1));
+        let c2 = Ref::Con(fn_.get_con(2));
+        let c10 = Ref::Con(fn_.get_con(10));
+        let c20 = Ref::Con(fn_.get_con(20));
+
+        fn_.blks[b_start].ins = vec![
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(cond), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(x), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kl, Ref::Tmp(ptr), Ref::None, Ref::None),
+        ];
+        fn_.blks[b_start].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(cond));
+        fn_.blks[b_start].s1 = Some(b_then);
+        fn_.blks[b_start].s2 = Some(b_else);
+
+        fn_.blks[b_then].ins = vec![Ins::new(
+            Op::Add,
+            ValCls::Kw,
+            Ref::Tmp(t_val),
+            Ref::Tmp(x),
+            c1,
+        )];
+        fn_.blks[b_then].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_then].s1 = Some(b_join);
+
+        fn_.blks[b_else].ins = vec![Ins::new(
+            Op::Sub,
+            ValCls::Kw,
+            Ref::Tmp(e_val),
+            Ref::Tmp(x),
+            c2,
+        )];
+        fn_.blks[b_else].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_else].s1 = Some(b_join);
+
+        fn_.blks[b_join].phis = vec![
+            Phi {
+                to: Ref::Tmp(sel_w),
+                cls: ValCls::Kw,
+                args: vec![(b_then, Ref::Tmp(t_val)), (b_else, Ref::Tmp(e_val))],
+            },
+            Phi {
+                to: Ref::Tmp(sel_l),
+                cls: ValCls::Kl,
+                args: vec![(b_then, c10), (b_else, c20)],
+            },
+        ];
+        fn_.blks[b_join].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(sel_w));
+        fn_.blks[b_join].s1 = Some(b_t2);
+        fn_.blks[b_join].s2 = Some(b_e2);
+
+        fn_.blks[b_t2].ins = vec![Ins::new(
+            Op::Loadsw,
+            ValCls::Kw,
+            Ref::Tmp(loaded),
+            Ref::Tmp(ptr),
+            Ref::None,
+        )];
+        fn_.blks[b_t2].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_t2].s1 = Some(b_end);
+
+        fn_.blks[b_e2].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_e2].s1 = Some(b_end);
+
+        fn_.blks[b_end].phis = vec![Phi {
+            to: Ref::Tmp(out),
+            cls: ValCls::Kw,
+            args: vec![(b_t2, Ref::Tmp(loaded)), (b_e2, Ref::Tmp(sel_w))],
+        }];
+        fn_.blks[b_end].jmp = Jmp::new(JmpKind::Retw, Ref::Tmp(out));
+
+        let mut cfg = fillcfg(&mut fn_, None);
+        let interner = StringInterner::new();
+        let mut dbg_buf = Vec::new();
+        {
+            let mut dbg = DebugCtx {
+                flags: DebugFlags::K,
+                interner: &interner,
+                out: &mut dbg_buf,
+            };
+            ifconvert(&mut fn_, &mut cfg, Some(&mut dbg));
+        }
+
+        assert_eq!(
+            fn_.blks[b_start].ins,
+            vec![
+                Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(cond), Ref::None, Ref::None),
+                Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(x), Ref::None, Ref::None),
+                Ins::new(Op::Par, ValCls::Kl, Ref::Tmp(ptr), Ref::None, Ref::None),
+                Ins::new(Op::Add, ValCls::Kw, Ref::Tmp(t_val), Ref::Tmp(x), c1),
+                Ins::new(Op::Sub, ValCls::Kw, Ref::Tmp(e_val), Ref::Tmp(x), c2),
+                Ins::new(Op::Sel0, ValCls::Kw, Ref::None, Ref::Tmp(cond), Ref::None),
+                Ins::new(
+                    Op::Sel1,
+                    ValCls::Kw,
+                    Ref::Tmp(sel_w),
+                    Ref::Tmp(t_val),
+                    Ref::Tmp(e_val),
+                ),
+                Ins::new(Op::Sel1, ValCls::Kl, Ref::Tmp(sel_l), c10, c20),
+            ]
+        );
+        assert_eq!(fn_.blks[b_start].jmp, Jmp::new(JmpKind::Jmp, Ref::None));
+        assert_eq!(fn_.blks[b_start].s1, Some(b_join));
+        assert_eq!(fn_.blks[b_start].s2, None);
+        assert_eq!(cfg.preds[b_join], vec![b_start]);
+        assert_eq!(fn_.blks[b_join].phis, vec![]);
+        assert_eq!(
+            fn_.blks[b_join].jmp,
+            Jmp::new(JmpKind::Jnz, Ref::Tmp(sel_w))
+        );
+        assert_eq!(cfg.preds[b_end], vec![b_e2, b_t2]);
+
+        let mut expected_dbg = Vec::new();
+        writeln!(&mut expected_dbg, "\n> If-conversion:").unwrap();
+        writeln!(&mut expected_dbg, "    @start -> @then, @else -> @join").unwrap();
+        writeln!(&mut expected_dbg, "\n> After if-conversion:").unwrap();
+        print_fn(&fn_, &interner, &mut expected_dbg).unwrap();
+        assert_eq!(
+            String::from_utf8(dbg_buf).unwrap(),
+            String::from_utf8(expected_dbg).unwrap()
+        );
+
+        let cfg2 = fillcfg(&mut fn_, None);
+        let uses2 = filluse(&mut fn_, &cfg2);
+        let dom2 = filldom(&fn_, &cfg2);
+        ssacheck(&fn_, &cfg2, &dom2, &uses2).unwrap();
+    }
+
+    #[test]
+    fn simpl_lowers_forward_reverse_zero_blit_and_pow2_udiv_urem() {
+        let mut fn_ = make_fn("simpl_test");
+        let b0 = fn_.blks.push(Blk::new("start"));
+        fn_.start = b0;
+
+        let src = add_named_tmp(&mut fn_, "src", Cls::Kl);
+        let dst = add_named_tmp(&mut fn_, "dst", Cls::Kl);
+        let u = add_named_tmp(&mut fn_, "u", Cls::Kw);
+        let ul = add_named_tmp(&mut fn_, "ul", Cls::Kl);
+        let q_pow2 = add_named_tmp(&mut fn_, "q_pow2", Cls::Kw);
+        let r_pow2 = add_named_tmp(&mut fn_, "r_pow2", Cls::Kl);
+        let q_one = add_named_tmp(&mut fn_, "q_one", Cls::Kw);
+        let r_one = add_named_tmp(&mut fn_, "r_one", Cls::Kw);
+        let q_nonpow = add_named_tmp(&mut fn_, "q_nonpow", Cls::Kw);
+        let r_zero = add_named_tmp(&mut fn_, "r_zero", Cls::Kw);
+
+        let c0 = Ref::Con(fn_.get_con(0));
+        let c1 = Ref::Con(fn_.get_con(1));
+        let c6 = Ref::Con(fn_.get_con(6));
+        let c8 = Ref::Con(fn_.get_con(8));
+        let c16 = Ref::Con(fn_.get_con(16));
+
+        fn_.blks[b0].ins = vec![
+            Ins::new(Op::Par, ValCls::Kl, Ref::Tmp(src), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kl, Ref::Tmp(dst), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(u), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kl, Ref::Tmp(ul), Ref::None, Ref::None),
+            Ins::new(
+                Op::Blit0,
+                ValCls::Kw,
+                Ref::None,
+                Ref::Tmp(src),
+                Ref::Tmp(dst),
+            ),
+            Ins::new(Op::Blit1, ValCls::Kw, Ref::None, Ref::Int(13), Ref::None),
+            Ins::new(
+                Op::Blit0,
+                ValCls::Kw,
+                Ref::None,
+                Ref::Tmp(src),
+                Ref::Tmp(dst),
+            ),
+            Ins::new(Op::Blit1, ValCls::Kw, Ref::None, Ref::Int(-13), Ref::None),
+            Ins::new(
+                Op::Blit0,
+                ValCls::Kw,
+                Ref::None,
+                Ref::Tmp(src),
+                Ref::Tmp(dst),
+            ),
+            Ins::new(Op::Blit1, ValCls::Kw, Ref::None, Ref::Int(0), Ref::None),
+            Ins::new(Op::Udiv, ValCls::Kw, Ref::Tmp(q_pow2), Ref::Tmp(u), c8),
+            Ins::new(Op::Urem, ValCls::Kl, Ref::Tmp(r_pow2), Ref::Tmp(ul), c16),
+            Ins::new(Op::Udiv, ValCls::Kw, Ref::Tmp(q_one), Ref::Tmp(u), c1),
+            Ins::new(Op::Urem, ValCls::Kw, Ref::Tmp(r_one), Ref::Tmp(u), c1),
+            Ins::new(Op::Udiv, ValCls::Kw, Ref::Tmp(q_nonpow), Ref::Tmp(u), c6),
+            Ins::new(Op::Urem, ValCls::Kw, Ref::Tmp(r_zero), Ref::Tmp(u), c0),
+        ];
+        fn_.blks[b0].jmp = Jmp::new(JmpKind::Retw, Ref::Tmp(q_pow2));
+
+        let next_tid = fn_.tmps.len() as u32;
+        simpl(&mut fn_);
+
+        let c3 = Ref::Con(fn_.get_con(3));
+        let c5 = Ref::Con(fn_.get_con(5));
+        let c12 = Ref::Con(fn_.get_con(12));
+        let c15 = Ref::Con(fn_.get_con(15));
+        let bt = |offset: u32| Ref::Tmp(qbe_ir::TmpId(next_tid + offset));
+
+        assert_eq!(
+            fn_.blks[b0].ins,
+            vec![
+                Ins::new(Op::Par, ValCls::Kl, Ref::Tmp(src), Ref::None, Ref::None),
+                Ins::new(Op::Par, ValCls::Kl, Ref::Tmp(dst), Ref::None, Ref::None),
+                Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(u), Ref::None, Ref::None),
+                Ins::new(Op::Par, ValCls::Kl, Ref::Tmp(ul), Ref::None, Ref::None),
+                Ins::new(Op::Add, ValCls::Kl, bt(17), Ref::Tmp(src), c0),
+                Ins::new(Op::Loadub, ValCls::Kw, bt(15), bt(17), Ref::None),
+                Ins::new(Op::Add, ValCls::Kl, bt(16), Ref::Tmp(dst), c0),
+                Ins::new(Op::Storeb, ValCls::Kw, Ref::None, bt(15), bt(16)),
+                Ins::new(Op::Add, ValCls::Kl, bt(14), Ref::Tmp(src), c1),
+                Ins::new(Op::Load, ValCls::Kw, bt(12), bt(14), Ref::None),
+                Ins::new(Op::Add, ValCls::Kl, bt(13), Ref::Tmp(dst), c1),
+                Ins::new(Op::Storew, ValCls::Kw, Ref::None, bt(12), bt(13)),
+                Ins::new(Op::Add, ValCls::Kl, bt(11), Ref::Tmp(src), c5),
+                Ins::new(Op::Load, ValCls::Kl, bt(9), bt(11), Ref::None),
+                Ins::new(Op::Add, ValCls::Kl, bt(10), Ref::Tmp(dst), c5),
+                Ins::new(Op::Storel, ValCls::Kw, Ref::None, bt(9), bt(10)),
+                Ins::new(Op::Add, ValCls::Kl, bt(8), Ref::Tmp(src), c12),
+                Ins::new(Op::Loadub, ValCls::Kw, bt(6), bt(8), Ref::None),
+                Ins::new(Op::Add, ValCls::Kl, bt(7), Ref::Tmp(dst), c12),
+                Ins::new(Op::Storeb, ValCls::Kw, Ref::None, bt(6), bt(7)),
+                Ins::new(Op::Add, ValCls::Kl, bt(5), Ref::Tmp(src), c8),
+                Ins::new(Op::Load, ValCls::Kw, bt(3), bt(5), Ref::None),
+                Ins::new(Op::Add, ValCls::Kl, bt(4), Ref::Tmp(dst), c8),
+                Ins::new(Op::Storew, ValCls::Kw, Ref::None, bt(3), bt(4)),
+                Ins::new(Op::Add, ValCls::Kl, bt(2), Ref::Tmp(src), c0),
+                Ins::new(Op::Load, ValCls::Kl, bt(0), bt(2), Ref::None),
+                Ins::new(Op::Add, ValCls::Kl, bt(1), Ref::Tmp(dst), c0),
+                Ins::new(Op::Storel, ValCls::Kw, Ref::None, bt(0), bt(1)),
+                Ins::new(Op::Shr, ValCls::Kw, Ref::Tmp(q_pow2), Ref::Tmp(u), c3),
+                Ins::new(Op::And, ValCls::Kl, Ref::Tmp(r_pow2), Ref::Tmp(ul), c15),
+                Ins::new(Op::Shr, ValCls::Kw, Ref::Tmp(q_one), Ref::Tmp(u), c0),
+                Ins::new(Op::And, ValCls::Kw, Ref::Tmp(r_one), Ref::Tmp(u), c0),
+                Ins::new(Op::Udiv, ValCls::Kw, Ref::Tmp(q_nonpow), Ref::Tmp(u), c6),
+                Ins::new(Op::Urem, ValCls::Kw, Ref::Tmp(r_zero), Ref::Tmp(u), c0),
+            ]
+        );
+    }
+
+    #[test]
+    fn fold_undef_guard_and_cast_int_to_float_exts_opfold() {
+        let mut fn_ = make_fn("fold_edge_cases");
+
+        let undef_cases = [
+            (Op::Div, false, Con::int(10), Con::Undef),
+            (Op::Div, true, Con::int(10), Con::Undef),
+            (Op::Div, false, Con::Undef, Con::int(2)),
+            (Op::Rem, false, Con::int(10), Con::Undef),
+            (Op::Rem, true, Con::Undef, Con::int(3)),
+            (Op::Udiv, false, Con::int(10), Con::Undef),
+            (Op::Udiv, true, Con::int(10), Con::Undef),
+            (Op::Urem, false, Con::int(10), Con::Undef),
+            (Op::Urem, true, Con::Undef, Con::int(4)),
+            (Op::Add, false, Con::Undef, Con::int(1)),
+            (Op::Add, true, Con::int(1), Con::Undef),
+            (Op::Csltw, false, Con::Undef, Con::int(1)),
+            (Op::Csltw, false, Con::int(1), Con::Undef),
+        ];
+        undef_cases.into_iter().for_each(|(op, wide, cl, cr)| {
+            assert_eq!(foldint(op, wide, &cl, &cr), None);
+        });
+
+        let cast_w = opfold(
+            Op::Cast,
+            ValCls::Kw,
+            &Con::single(1.5),
+            &Con::int(0),
+            &mut fn_,
+        )
+        .unwrap();
+        assert_eq!(
+            fn_.cons[cast_w.as_con().unwrap()],
+            Con::Bits {
+                bits: 1.5f32.to_bits() as u64,
+                flt: FloatKind::Int,
+            }
+        );
+
+        let cast_l = opfold(
+            Op::Cast,
+            ValCls::Kl,
+            &Con::double(-2.25),
+            &Con::int(0),
+            &mut fn_,
+        )
+        .unwrap();
+        assert_eq!(
+            fn_.cons[cast_l.as_con().unwrap()],
+            Con::Bits {
+                bits: (-2.25f64).to_bits(),
+                flt: FloatKind::Int,
+            }
+        );
+
+        let cast_s = opfold(
+            Op::Cast,
+            ValCls::Ks,
+            &Con::int(1.5f32.to_bits() as i64),
+            &Con::int(0),
+            &mut fn_,
+        )
+        .unwrap();
+        assert_eq!(
+            fn_.cons[cast_s.as_con().unwrap()],
+            Con::Bits {
+                bits: 1.5f32.to_bits() as u64,
+                flt: FloatKind::Single,
+            }
+        );
+
+        let cast_d = opfold(
+            Op::Cast,
+            ValCls::Kd,
+            &Con::int((-2.25f64).to_bits() as i64),
+            &Con::int(0),
+            &mut fn_,
+        )
+        .unwrap();
+        assert_eq!(
+            fn_.cons[cast_d.as_con().unwrap()],
+            Con::Bits {
+                bits: (-2.25f64).to_bits(),
+                flt: FloatKind::Double,
+            }
+        );
+
+        let swtof_s = opfold(Op::Swtof, ValCls::Ks, &Con::int(-5), &Con::int(0), &mut fn_).unwrap();
+        assert_eq!(
+            fn_.cons[swtof_s.as_con().unwrap()],
+            Con::Bits {
+                bits: (-5.0f32).to_bits() as u64,
+                flt: FloatKind::Single,
+            }
+        );
+
+        let swtof_d = opfold(Op::Swtof, ValCls::Kd, &Con::int(-5), &Con::int(0), &mut fn_).unwrap();
+        assert_eq!(
+            fn_.cons[swtof_d.as_con().unwrap()],
+            Con::Bits {
+                bits: (-5.0f64).to_bits(),
+                flt: FloatKind::Double,
+            }
+        );
+
+        let uwtof_s = opfold(Op::Uwtof, ValCls::Ks, &Con::int(-1), &Con::int(0), &mut fn_).unwrap();
+        assert_eq!(
+            fn_.cons[uwtof_s.as_con().unwrap()],
+            Con::Bits {
+                bits: (u32::MAX as f32).to_bits() as u64,
+                flt: FloatKind::Single,
+            }
+        );
+
+        let uwtof_d = opfold(Op::Uwtof, ValCls::Kd, &Con::int(-1), &Con::int(0), &mut fn_).unwrap();
+        assert_eq!(
+            fn_.cons[uwtof_d.as_con().unwrap()],
+            Con::Bits {
+                bits: (u32::MAX as f64).to_bits(),
+                flt: FloatKind::Double,
+            }
+        );
+
+        let sltof_s = opfold(
+            Op::Sltof,
+            ValCls::Ks,
+            &Con::int(-1_000_000_000_000),
+            &Con::int(0),
+            &mut fn_,
+        )
+        .unwrap();
+        assert_eq!(
+            fn_.cons[sltof_s.as_con().unwrap()],
+            Con::Bits {
+                bits: (-1_000_000_000_000i64 as f32).to_bits() as u64,
+                flt: FloatKind::Single,
+            }
+        );
+
+        let sltof_d = opfold(
+            Op::Sltof,
+            ValCls::Kd,
+            &Con::int(-1_000_000_000_000),
+            &Con::int(0),
+            &mut fn_,
+        )
+        .unwrap();
+        assert_eq!(
+            fn_.cons[sltof_d.as_con().unwrap()],
+            Con::Bits {
+                bits: (-1_000_000_000_000_f64).to_bits(),
+                flt: FloatKind::Double,
+            }
+        );
+
+        let ultof_s = opfold(Op::Ultof, ValCls::Ks, &Con::int(-1), &Con::int(0), &mut fn_).unwrap();
+        assert_eq!(
+            fn_.cons[ultof_s.as_con().unwrap()],
+            Con::Bits {
+                bits: (u64::MAX as f32).to_bits() as u64,
+                flt: FloatKind::Single,
+            }
+        );
+
+        let ultof_d = opfold(Op::Ultof, ValCls::Kd, &Con::int(-1), &Con::int(0), &mut fn_).unwrap();
+        assert_eq!(
+            fn_.cons[ultof_d.as_con().unwrap()],
+            Con::Bits {
+                bits: (u64::MAX as f64).to_bits(),
+                flt: FloatKind::Double,
+            }
+        );
+
+        let exts_d = opfold(
+            Op::Exts,
+            ValCls::Kd,
+            &Con::single(1.25),
+            &Con::int(0),
+            &mut fn_,
+        )
+        .unwrap();
+        assert_eq!(
+            fn_.cons[exts_d.as_con().unwrap()],
+            Con::Bits {
+                bits: (1.25f32 as f64).to_bits(),
+                flt: FloatKind::Double,
+            }
+        );
+    }
+
+    #[test]
+    fn simpl_masks_kw_width_and_handles_64bit_boundary_divisors() {
+        let mut fn_ = make_fn("simpl_width_boundaries");
+        let b0 = fn_.blks.push(Blk::new("start"));
+        fn_.start = b0;
+
+        let u = add_named_tmp(&mut fn_, "u", Cls::Kw);
+        let ul = add_named_tmp(&mut fn_, "ul", Cls::Kl);
+        let qw_hi = add_named_tmp(&mut fn_, "qw_hi", Cls::Kw);
+        let rw_hi = add_named_tmp(&mut fn_, "rw_hi", Cls::Kw);
+        let qw_min = add_named_tmp(&mut fn_, "qw_min", Cls::Kw);
+        let rw_min = add_named_tmp(&mut fn_, "rw_min", Cls::Kw);
+        let ql_msb = add_named_tmp(&mut fn_, "ql_msb", Cls::Kl);
+        let rl_msb = add_named_tmp(&mut fn_, "rl_msb", Cls::Kl);
+        let qw_max = add_named_tmp(&mut fn_, "qw_max", Cls::Kw);
+        let rw_max = add_named_tmp(&mut fn_, "rw_max", Cls::Kw);
+        let ql_max = add_named_tmp(&mut fn_, "ql_max", Cls::Kl);
+        let rl_max = add_named_tmp(&mut fn_, "rl_max", Cls::Kl);
+
+        let c_1shl32 = Ref::Con(fn_.get_con((1u64 << 32) as i64));
+        let c_i32min = Ref::Con(fn_.get_con(i32::MIN as i64));
+        let c_1shl63 = Ref::Con(fn_.get_con((1u64 << 63) as i64));
+        let c_umax = Ref::Con(fn_.get_con(u64::MAX as i64));
+
+        fn_.blks[b0].ins = vec![
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(u), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kl, Ref::Tmp(ul), Ref::None, Ref::None),
+            Ins::new(Op::Udiv, ValCls::Kw, Ref::Tmp(qw_hi), Ref::Tmp(u), c_1shl32),
+            Ins::new(Op::Urem, ValCls::Kw, Ref::Tmp(rw_hi), Ref::Tmp(u), c_1shl32),
+            Ins::new(
+                Op::Udiv,
+                ValCls::Kw,
+                Ref::Tmp(qw_min),
+                Ref::Tmp(u),
+                c_i32min,
+            ),
+            Ins::new(
+                Op::Urem,
+                ValCls::Kw,
+                Ref::Tmp(rw_min),
+                Ref::Tmp(u),
+                c_i32min,
+            ),
+            Ins::new(
+                Op::Udiv,
+                ValCls::Kl,
+                Ref::Tmp(ql_msb),
+                Ref::Tmp(ul),
+                c_1shl63,
+            ),
+            Ins::new(
+                Op::Urem,
+                ValCls::Kl,
+                Ref::Tmp(rl_msb),
+                Ref::Tmp(ul),
+                c_1shl63,
+            ),
+            Ins::new(Op::Udiv, ValCls::Kw, Ref::Tmp(qw_max), Ref::Tmp(u), c_umax),
+            Ins::new(Op::Urem, ValCls::Kw, Ref::Tmp(rw_max), Ref::Tmp(u), c_umax),
+            Ins::new(Op::Udiv, ValCls::Kl, Ref::Tmp(ql_max), Ref::Tmp(ul), c_umax),
+            Ins::new(Op::Urem, ValCls::Kl, Ref::Tmp(rl_max), Ref::Tmp(ul), c_umax),
+        ];
+        fn_.blks[b0].jmp = Jmp::new(JmpKind::Retw, Ref::Tmp(qw_min));
+
+        simpl(&mut fn_);
+
+        let c31 = Ref::Con(fn_.get_con(31));
+        let c_mask31 = Ref::Con(fn_.get_con(0x7fff_ffff));
+        let c63 = Ref::Con(fn_.get_con(63));
+        let c_mask63 = Ref::Con(fn_.get_con(i64::MAX));
+
+        assert_eq!(
+            fn_.blks[b0].ins,
+            vec![
+                Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(u), Ref::None, Ref::None),
+                Ins::new(Op::Par, ValCls::Kl, Ref::Tmp(ul), Ref::None, Ref::None),
+                Ins::new(Op::Udiv, ValCls::Kw, Ref::Tmp(qw_hi), Ref::Tmp(u), c_1shl32),
+                Ins::new(Op::Urem, ValCls::Kw, Ref::Tmp(rw_hi), Ref::Tmp(u), c_1shl32),
+                Ins::new(Op::Shr, ValCls::Kw, Ref::Tmp(qw_min), Ref::Tmp(u), c31),
+                Ins::new(Op::And, ValCls::Kw, Ref::Tmp(rw_min), Ref::Tmp(u), c_mask31),
+                Ins::new(Op::Shr, ValCls::Kl, Ref::Tmp(ql_msb), Ref::Tmp(ul), c63),
+                Ins::new(
+                    Op::And,
+                    ValCls::Kl,
+                    Ref::Tmp(rl_msb),
+                    Ref::Tmp(ul),
+                    c_mask63
+                ),
+                Ins::new(Op::Udiv, ValCls::Kw, Ref::Tmp(qw_max), Ref::Tmp(u), c_umax),
+                Ins::new(Op::Urem, ValCls::Kw, Ref::Tmp(rw_max), Ref::Tmp(u), c_umax),
+                Ins::new(Op::Udiv, ValCls::Kl, Ref::Tmp(ql_max), Ref::Tmp(ul), c_umax),
+                Ins::new(Op::Urem, ValCls::Kl, Ref::Tmp(rl_max), Ref::Tmp(ul), c_umax),
+            ]
+        );
+    }
+
+    #[test]
+    fn ifconvert_single_branch_if_then_if_else_polarity_and_fp_phi_rejection() {
+        let mut fn_then = make_fn("ifopt_single_then");
+        let t_if = fn_then.blks.push(Blk::new("start"));
+        let t_then = fn_then.blks.push(Blk::new("then"));
+        let t_join = fn_then.blks.push(Blk::new("join"));
+        fn_then.start = t_if;
+
+        let t_cond = add_named_tmp(&mut fn_then, "cond", Cls::Kw);
+        let t_x = add_named_tmp(&mut fn_then, "x", Cls::Kw);
+        let t_inc = add_named_tmp(&mut fn_then, "inc", Cls::Kw);
+        let t_res = add_named_tmp(&mut fn_then, "res", Cls::Kw);
+        let tc1 = Ref::Con(fn_then.get_con(1));
+
+        fn_then.blks[t_if].ins = vec![
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(t_cond), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(t_x), Ref::None, Ref::None),
+        ];
+        fn_then.blks[t_if].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(t_cond));
+        fn_then.blks[t_if].s1 = Some(t_then);
+        fn_then.blks[t_if].s2 = Some(t_join);
+
+        fn_then.blks[t_then].ins = vec![Ins::new(
+            Op::Add,
+            ValCls::Kw,
+            Ref::Tmp(t_inc),
+            Ref::Tmp(t_x),
+            tc1,
+        )];
+        fn_then.blks[t_then].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_then.blks[t_then].s1 = Some(t_join);
+
+        fn_then.blks[t_join].phis = vec![Phi {
+            to: Ref::Tmp(t_res),
+            cls: ValCls::Kw,
+            args: vec![(t_then, Ref::Tmp(t_inc)), (t_if, Ref::Tmp(t_x))],
+        }];
+        fn_then.blks[t_join].jmp = Jmp::new(JmpKind::Retw, Ref::Tmp(t_res));
+
+        let mut cfg_then = fillcfg(&mut fn_then, None);
+        ifconvert(&mut fn_then, &mut cfg_then, None);
+
+        assert_eq!(
+            fn_then.blks[t_if].ins,
+            vec![
+                Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(t_cond), Ref::None, Ref::None),
+                Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(t_x), Ref::None, Ref::None),
+                Ins::new(Op::Add, ValCls::Kw, Ref::Tmp(t_inc), Ref::Tmp(t_x), tc1),
+                Ins::new(Op::Sel0, ValCls::Kw, Ref::None, Ref::Tmp(t_cond), Ref::None),
+                Ins::new(
+                    Op::Sel1,
+                    ValCls::Kw,
+                    Ref::Tmp(t_res),
+                    Ref::Tmp(t_inc),
+                    Ref::Tmp(t_x),
+                ),
+            ]
+        );
+        assert_eq!(fn_then.blks[t_if].jmp, Jmp::new(JmpKind::Jmp, Ref::None));
+        assert_eq!(fn_then.blks[t_if].s1, Some(t_join));
+        assert_eq!(fn_then.blks[t_if].s2, None);
+        assert_eq!(cfg_then.preds[t_join], vec![t_if]);
+        assert_eq!(fn_then.blks[t_join].phis, vec![]);
+        let cfg_then2 = fillcfg(&mut fn_then, None);
+        let uses_then2 = filluse(&mut fn_then, &cfg_then2);
+        let dom_then2 = filldom(&fn_then, &cfg_then2);
+        ssacheck(&fn_then, &cfg_then2, &dom_then2, &uses_then2).unwrap();
+
+        let mut fn_else = make_fn("ifopt_single_else");
+        let e_if = fn_else.blks.push(Blk::new("start"));
+        let e_else = fn_else.blks.push(Blk::new("else"));
+        let e_join = fn_else.blks.push(Blk::new("join"));
+        fn_else.start = e_if;
+
+        let e_cond = add_named_tmp(&mut fn_else, "cond", Cls::Kw);
+        let e_x = add_named_tmp(&mut fn_else, "x", Cls::Kw);
+        let e_dec = add_named_tmp(&mut fn_else, "dec", Cls::Kw);
+        let e_res = add_named_tmp(&mut fn_else, "res", Cls::Kw);
+        let ec2 = Ref::Con(fn_else.get_con(2));
+
+        fn_else.blks[e_if].ins = vec![
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(e_cond), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(e_x), Ref::None, Ref::None),
+        ];
+        fn_else.blks[e_if].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(e_cond));
+        fn_else.blks[e_if].s1 = Some(e_join);
+        fn_else.blks[e_if].s2 = Some(e_else);
+
+        fn_else.blks[e_else].ins = vec![Ins::new(
+            Op::Sub,
+            ValCls::Kw,
+            Ref::Tmp(e_dec),
+            Ref::Tmp(e_x),
+            ec2,
+        )];
+        fn_else.blks[e_else].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_else.blks[e_else].s1 = Some(e_join);
+
+        fn_else.blks[e_join].phis = vec![Phi {
+            to: Ref::Tmp(e_res),
+            cls: ValCls::Kw,
+            args: vec![(e_if, Ref::Tmp(e_x)), (e_else, Ref::Tmp(e_dec))],
+        }];
+        fn_else.blks[e_join].jmp = Jmp::new(JmpKind::Retw, Ref::Tmp(e_res));
+
+        let mut cfg_else = fillcfg(&mut fn_else, None);
+        ifconvert(&mut fn_else, &mut cfg_else, None);
+
+        assert_eq!(
+            fn_else.blks[e_if].ins,
+            vec![
+                Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(e_cond), Ref::None, Ref::None),
+                Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(e_x), Ref::None, Ref::None),
+                Ins::new(Op::Sub, ValCls::Kw, Ref::Tmp(e_dec), Ref::Tmp(e_x), ec2),
+                Ins::new(Op::Sel0, ValCls::Kw, Ref::None, Ref::Tmp(e_cond), Ref::None),
+                Ins::new(
+                    Op::Sel1,
+                    ValCls::Kw,
+                    Ref::Tmp(e_res),
+                    Ref::Tmp(e_x),
+                    Ref::Tmp(e_dec),
+                ),
+            ]
+        );
+        assert_eq!(fn_else.blks[e_if].jmp, Jmp::new(JmpKind::Jmp, Ref::None));
+        assert_eq!(fn_else.blks[e_if].s1, Some(e_join));
+        assert_eq!(fn_else.blks[e_if].s2, None);
+        assert_eq!(cfg_else.preds[e_join], vec![e_if]);
+        assert_eq!(fn_else.blks[e_join].phis, vec![]);
+        let cfg_else2 = fillcfg(&mut fn_else, None);
+        let uses_else2 = filluse(&mut fn_else, &cfg_else2);
+        let dom_else2 = filldom(&fn_else, &cfg_else2);
+        ssacheck(&fn_else, &cfg_else2, &dom_else2, &uses_else2).unwrap();
+
+        let mut fn_fp = make_fn("ifopt_reject_fp_phi");
+        let f_if = fn_fp.blks.push(Blk::new("start"));
+        let f_then = fn_fp.blks.push(Blk::new("then"));
+        let f_else = fn_fp.blks.push(Blk::new("else"));
+        let f_join = fn_fp.blks.push(Blk::new("join"));
+        fn_fp.start = f_if;
+
+        let f_cond = add_named_tmp(&mut fn_fp, "cond", Cls::Kw);
+        let f_a = add_named_tmp(&mut fn_fp, "a", Cls::Kd);
+        let f_b = add_named_tmp(&mut fn_fp, "b", Cls::Kd);
+        let f_res = add_named_tmp(&mut fn_fp, "res", Cls::Kd);
+
+        fn_fp.blks[f_if].ins = vec![
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(f_cond), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kd, Ref::Tmp(f_a), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kd, Ref::Tmp(f_b), Ref::None, Ref::None),
+        ];
+        fn_fp.blks[f_if].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(f_cond));
+        fn_fp.blks[f_if].s1 = Some(f_then);
+        fn_fp.blks[f_if].s2 = Some(f_else);
+
+        fn_fp.blks[f_then].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_fp.blks[f_then].s1 = Some(f_join);
+
+        fn_fp.blks[f_else].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_fp.blks[f_else].s1 = Some(f_join);
+
+        let expected_fp_phis = vec![Phi {
+            to: Ref::Tmp(f_res),
+            cls: ValCls::Kd,
+            args: vec![(f_then, Ref::Tmp(f_a)), (f_else, Ref::Tmp(f_b))],
+        }];
+        fn_fp.blks[f_join].phis = expected_fp_phis.clone();
+        fn_fp.blks[f_join].jmp = Jmp::new(JmpKind::Retd, Ref::Tmp(f_res));
+
+        let mut cfg_fp = fillcfg(&mut fn_fp, None);
+        ifconvert(&mut fn_fp, &mut cfg_fp, None);
+
+        assert_eq!(
+            fn_fp.blks[f_if].jmp,
+            Jmp::new(JmpKind::Jnz, Ref::Tmp(f_cond))
+        );
+        assert_eq!(fn_fp.blks[f_if].s1, Some(f_then));
+        assert_eq!(fn_fp.blks[f_if].s2, Some(f_else));
+        assert_eq!(fn_fp.blks[f_join].phis, expected_fp_phis);
+        assert_eq!(cfg_fp.preds[f_join], vec![f_else, f_then]);
+    }
+
+    #[test]
+    fn gcm_schedblk_preserves_arg_call_igroup_and_chains_multilevel_sinkref() {
+        let mut fn_ = make_fn("gcm_igroup_and_sinkref_chain");
+        let b_start = fn_.blks.push(Blk::new("start"));
+        let b_call = fn_.blks.push(Blk::new("call_blk"));
+        let b_other = fn_.blks.push(Blk::new("other"));
+        fn_.start = b_start;
+
+        let cond = add_named_tmp(&mut fn_, "cond", Cls::Kw);
+        let x = add_named_tmp(&mut fn_, "x", Cls::Kw);
+        let y = add_named_tmp(&mut fn_, "y", Cls::Kw);
+        let base = add_named_tmp(&mut fn_, "base", Cls::Kl);
+        let idx = add_named_tmp(&mut fn_, "idx", Cls::Kl);
+        let v_arg = add_named_tmp(&mut fn_, "v_arg", Cls::Kw);
+        let scaled = add_named_tmp(&mut fn_, "scaled", Cls::Kl);
+        let addr = add_named_tmp(&mut fn_, "addr", Cls::Kl);
+        let cal_res = add_named_tmp(&mut fn_, "cal_res", Cls::Kw);
+        let loaded = add_named_tmp(&mut fn_, "loaded", Cls::Kw);
+        let out = add_named_tmp(&mut fn_, "out", Cls::Kw);
+
+        let c3 = Ref::Con(fn_.get_con(3));
+        let callee = Ref::Con(fn_.new_con(Con::addr(
+            Sym {
+                kind: SymKind::Glo,
+                id: SymId(7),
+            },
+            0,
+        )));
+
+        fn_.blks[b_start].ins = vec![
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(cond), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(x), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kw, Ref::Tmp(y), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kl, Ref::Tmp(base), Ref::None, Ref::None),
+            Ins::new(Op::Par, ValCls::Kl, Ref::Tmp(idx), Ref::None, Ref::None),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(v_arg),
+                Ref::Tmp(x),
+                Ref::Tmp(y),
+            ),
+            Ins::new(Op::Shl, ValCls::Kl, Ref::Tmp(scaled), Ref::Tmp(idx), c3),
+            Ins::new(
+                Op::Add,
+                ValCls::Kl,
+                Ref::Tmp(addr),
+                Ref::Tmp(base),
+                Ref::Tmp(scaled),
+            ),
+        ];
+        fn_.blks[b_start].jmp = Jmp::new(JmpKind::Jnz, Ref::Tmp(cond));
+        fn_.blks[b_start].s1 = Some(b_call);
+        fn_.blks[b_start].s2 = Some(b_other);
+
+        fn_.blks[b_call].ins = vec![
+            Ins::new(Op::Arg, ValCls::Kw, Ref::None, Ref::Tmp(x), Ref::None),
+            Ins::new(Op::Arg, ValCls::Kw, Ref::None, Ref::Tmp(v_arg), Ref::None),
+            Ins::new(Op::Call, ValCls::Kw, Ref::Tmp(cal_res), callee, Ref::None),
+            Ins::new(
+                Op::Loadsw,
+                ValCls::Kw,
+                Ref::Tmp(loaded),
+                Ref::Tmp(addr),
+                Ref::None,
+            ),
+            Ins::new(
+                Op::Add,
+                ValCls::Kw,
+                Ref::Tmp(out),
+                Ref::Tmp(cal_res),
+                Ref::Tmp(loaded),
+            ),
+        ];
+        fn_.blks[b_call].jmp = Jmp::new(JmpKind::Retw, Ref::Tmp(out));
+
+        fn_.blks[b_other].jmp = Jmp::new(JmpKind::Retl, Ref::Tmp(addr));
+
+        let cfg = fillcfg(&mut fn_, None);
+        assert_eq!(fn_.rpo, vec![b_start, b_other, b_call]);
+        let dom = filldom(&fn_, &cfg);
+        let mut uses = filluse(&mut fn_, &cfg);
+        ssacheck(&fn_, &cfg, &dom, &uses).unwrap();
+
+        let next_tid = fn_.tmps.len() as u32;
+        gcm(&mut fn_, &cfg, &dom, &mut uses, None);
+        let uses_post = filluse(&mut fn_, &cfg);
+        ssacheck(&fn_, &cfg, &dom, &uses_post).unwrap();
+
+        let snk_other_addr = Ref::Tmp(TmpId(next_tid));
+        let snk_other_scaled = Ref::Tmp(TmpId(next_tid + 1));
+        let snk_call_addr = Ref::Tmp(TmpId(next_tid + 2));
+        let snk_call_scaled = Ref::Tmp(TmpId(next_tid + 3));
+
+        assert_eq!(
+            fn_.blks[b_call].ins,
+            vec![
+                Ins::new(
+                    Op::Add,
+                    ValCls::Kw,
+                    Ref::Tmp(v_arg),
+                    Ref::Tmp(x),
+                    Ref::Tmp(y),
+                ),
+                Ins::new(Op::Arg, ValCls::Kw, Ref::None, Ref::Tmp(x), Ref::None),
+                Ins::new(Op::Arg, ValCls::Kw, Ref::None, Ref::Tmp(v_arg), Ref::None),
+                Ins::new(Op::Call, ValCls::Kw, Ref::Tmp(cal_res), callee, Ref::None),
+                Ins::new(Op::Shl, ValCls::Kl, snk_call_scaled, Ref::Tmp(idx), c3),
+                Ins::new(
+                    Op::Add,
+                    ValCls::Kl,
+                    snk_call_addr,
+                    Ref::Tmp(base),
+                    snk_call_scaled,
+                ),
+                Ins::new(
+                    Op::Loadsw,
+                    ValCls::Kw,
+                    Ref::Tmp(loaded),
+                    snk_call_addr,
+                    Ref::None,
+                ),
+                Ins::new(
+                    Op::Add,
+                    ValCls::Kw,
+                    Ref::Tmp(out),
+                    Ref::Tmp(cal_res),
+                    Ref::Tmp(loaded),
+                ),
+            ]
+        );
+        assert_eq!(
+            fn_.blks[b_other].ins,
+            vec![
+                Ins::new(Op::Shl, ValCls::Kl, snk_other_scaled, Ref::Tmp(idx), c3),
+                Ins::new(
+                    Op::Add,
+                    ValCls::Kl,
+                    snk_other_addr,
+                    Ref::Tmp(base),
+                    snk_other_scaled,
+                ),
+            ]
+        );
+        assert_eq!(
+            fn_.blks[b_other].jmp,
+            Jmp::new(JmpKind::Retl, snk_other_addr)
+        );
     }
 }
