@@ -1,0 +1,6 @@
+# expect-error: amd64_win UnsupportedTargetFeature
+export function l $f() {
+@start
+	%p =l copy extern $g
+	ret %p
+}

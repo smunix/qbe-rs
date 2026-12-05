@@ -1,0 +1,5 @@
+# expect-error: any Parse ReturnInVoidFunction
+function $f() {
+@start
+	ret 0
+}

@@ -1,0 +1,25 @@
+type :dd = { d, d }
+
+export function d $q_dd(d %f0, d %f1, d %f2, d %f3, d %f4, d %f5, :dd %s) {
+@start
+	%a =d loadd %s
+	%bp =l add %s, 8
+	%b =d loadd %bp
+	%res =d add %a, %b
+	ret %res
+}
+
+# >>> driver
+# #include <stdio.h>
+# typedef struct { double a; double b; } Dd;
+# extern double q_dd(double, double, double, double, double, double, Dd);
+# int main(void) {
+# 	Dd s = { 12.5, 24.5 };
+# 	printf("%.1f\n", q_dd(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, s));
+# 	return 0;
+# }
+# <<<
+
+# >>> output
+# 37.0
+# <<<

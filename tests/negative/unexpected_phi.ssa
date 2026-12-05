@@ -1,0 +1,14 @@
+# expect-error: any Parse UnexpectedPhi
+function w $f(w %c) {
+@start
+	jnz %c, @a, @b
+@a
+	jmp @join
+@b
+	jmp @join
+@join
+	%y =w add 1, 2
+	%x =w phi @a 1, @b 2
+	%z =w add %x, %y
+	ret %z
+}

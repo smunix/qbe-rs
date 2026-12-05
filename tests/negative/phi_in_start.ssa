@@ -1,0 +1,6 @@
+# expect-error: any Parse PhiInStartBlock
+function w $f() {
+@start
+	%x =w phi @start 1
+	ret %x
+}

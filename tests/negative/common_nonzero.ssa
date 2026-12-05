@@ -1,0 +1,2 @@
+# expect-error: any InvalidInput
+common data $bad_comm = align 4 { w 42 }

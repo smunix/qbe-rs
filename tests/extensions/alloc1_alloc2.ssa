@@ -1,0 +1,24 @@
+export function w $check_alloc12() {
+@start
+	%p1 =l alloc1 4
+	%p2 =l alloc2 8
+	storeb 17, %p1
+	storeh 25, %p2
+	%v1 =w loadub %p1
+	%v2 =w loaduh %p2
+	%sum =w add %v1, %v2
+	ret %sum
+}
+
+# >>> driver
+# #include <stdio.h>
+# extern int check_alloc12(void);
+# int main(void) {
+# 	printf("%d\n", check_alloc12());
+# 	return 0;
+# }
+# <<<
+
+# >>> output
+# 42
+# <<<

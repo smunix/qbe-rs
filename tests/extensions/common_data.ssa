@@ -1,0 +1,26 @@
+common data $comm_buf = align 8 { z 16 }
+data $empty_dat = {}
+
+export function l $comm_ptr() {
+@start
+	ret $comm_buf
+}
+
+export function l $empty_ptr() {
+@start
+	ret $empty_dat
+}
+
+# >>> driver
+# #include <stdio.h>
+# extern long *comm_ptr(void);
+# int main(void) {
+# 	long *p = comm_ptr();
+# 	printf("%ld\n", p[0] + p[1]);
+# 	return 0;
+# }
+# <<<
+
+# >>> output
+# 0
+# <<<

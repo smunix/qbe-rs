@@ -1,0 +1,22 @@
+dbgfile "dbg_file_loc.c"
+
+export function w $dbg_add(w %a, w %b) {
+@start
+	dbgloc 10, 4
+	%r =w add %a, %b
+	dbgloc 11
+	ret %r
+}
+
+# >>> driver
+# #include <stdio.h>
+# extern int dbg_add(int, int);
+# int main(void) {
+# 	printf("%d\n", dbg_add(20, 22));
+# 	return 0;
+# }
+# <<<
+
+# >>> output
+# 42
+# <<<

@@ -1,0 +1,6 @@
+# expect-error: any Parse InvalidBlitSize
+function $f(l %src, l %dst) {
+@start
+	blit %src, %dst, 268435456
+	ret
+}

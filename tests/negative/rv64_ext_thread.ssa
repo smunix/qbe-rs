@@ -1,0 +1,6 @@
+# expect-error: rv64 UnsupportedTargetFeature
+export function l $f() {
+@start
+	%p =l copy extern thread $et
+	ret %p
+}

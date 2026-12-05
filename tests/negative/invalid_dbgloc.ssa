@@ -1,0 +1,6 @@
+# expect-error: any Parse InvalidDbgloc
+function $f() {
+@start
+	dbgloc 536870912, 0
+	ret
+}

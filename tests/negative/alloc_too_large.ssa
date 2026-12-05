@@ -1,0 +1,6 @@
+# expect-error: any InvalidInput
+export function l $f() {
+@start
+	%p =l alloc8 17179869184
+	ret %p
+}

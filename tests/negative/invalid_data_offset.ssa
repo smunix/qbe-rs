@@ -1,0 +1,3 @@
+# expect-error: any Parse InvalidDataOffset
+data $a = { w 1 }
+data $bad = { l $a + 4 + 8 }

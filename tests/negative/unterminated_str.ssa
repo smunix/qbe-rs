@@ -1,0 +1,2 @@
+# expect-error: any Parse UnterminatedString
+data $s = { b "unterminated

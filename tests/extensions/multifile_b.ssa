@@ -1,0 +1,29 @@
+dbgfile "multifile_b.c"
+
+export function d $mf_add_b(w %cond, d %x) {
+@start
+	dbgloc 20, 1
+	jnz %cond, @pos, @neg
+@pos
+	%r =d add %x, d_2.5
+	jmp @done
+@neg
+	%n =d sub %x, d_2.5
+	jmp @done
+@done
+	%out =d phi @pos %r, @neg %n
+	ret %out
+}
+
+# >>> driver
+# #include <stdio.h>
+# extern double mf_add_b(int, double);
+# int main(void) {
+# 	printf("%.1f\n", mf_add_b(1, 10.0));
+# 	return 0;
+# }
+# <<<
+
+# >>> output
+# 12.5
+# <<<
