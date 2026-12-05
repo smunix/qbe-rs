@@ -1,4 +1,4 @@
-//! Target backend trait and static `TargetKind` dispatch scaffold.
+//! Target backend trait and static `TargetKind` dispatch.
 
 use std::io::Write;
 
@@ -7,6 +7,7 @@ use qbe_ir::{
     RegInfo, TargetKind, TargetSpec, Typ, TypId, UseInfo,
 };
 
+use crate::amd64::{Amd64Apple, Amd64Sysv, Amd64Win};
 use crate::arm64::{Arm64Apple, Arm64Elf};
 
 /// Target lowering, instruction selection, and GAS emission contract.
@@ -44,6 +45,9 @@ pub trait TargetBackend: TargetSpec {
 /// Static dispatch wrapper over concrete zero-sized target backends.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum Target {
+    Amd64Sysv(Amd64Sysv),
+    Amd64Apple(Amd64Apple),
+    Amd64Win(Amd64Win),
     Arm64(Arm64Elf),
     Arm64Apple(Arm64Apple),
 }
@@ -51,12 +55,12 @@ pub enum Target {
 impl Target {
     pub fn from_kind(kind: TargetKind) -> Result<Self, CompileError> {
         match kind {
+            TargetKind::Amd64Sysv => Ok(Self::Amd64Sysv(Amd64Sysv)),
+            TargetKind::Amd64Apple => Ok(Self::Amd64Apple(Amd64Apple)),
+            TargetKind::Amd64Win => Ok(Self::Amd64Win(Amd64Win)),
             TargetKind::Arm64 => Ok(Self::Arm64(Arm64Elf)),
             TargetKind::Arm64Apple => Ok(Self::Arm64Apple(Arm64Apple)),
-            TargetKind::Amd64Sysv
-            | TargetKind::Amd64Apple
-            | TargetKind::Amd64Win
-            | TargetKind::Rv64 => Err(CompileError::UnsupportedTargetFeature {
+            TargetKind::Rv64 => Err(CompileError::UnsupportedTargetFeature {
                 target: kind.name(),
                 feature: "backend not yet implemented".into(),
             }),
@@ -67,6 +71,9 @@ impl Target {
 impl TargetSpec for Target {
     fn kind(&self) -> TargetKind {
         match self {
+            Self::Amd64Sysv(t) => t.kind(),
+            Self::Amd64Apple(t) => t.kind(),
+            Self::Amd64Win(t) => t.kind(),
             Self::Arm64(t) => t.kind(),
             Self::Arm64Apple(t) => t.kind(),
         }
@@ -74,6 +81,9 @@ impl TargetSpec for Target {
 
     fn name(&self) -> &'static str {
         match self {
+            Self::Amd64Sysv(t) => t.name(),
+            Self::Amd64Apple(t) => t.name(),
+            Self::Amd64Win(t) => t.name(),
             Self::Arm64(t) => t.name(),
             Self::Arm64Apple(t) => t.name(),
         }
@@ -81,6 +91,9 @@ impl TargetSpec for Target {
 
     fn reg_info(&self) -> RegInfo {
         match self {
+            Self::Amd64Sysv(t) => t.reg_info(),
+            Self::Amd64Apple(t) => t.reg_info(),
+            Self::Amd64Win(t) => t.reg_info(),
             Self::Arm64(t) => t.reg_info(),
             Self::Arm64Apple(t) => t.reg_info(),
         }
@@ -88,6 +101,9 @@ impl TargetSpec for Target {
 
     fn ret_regs(&self, call_ref: Ref) -> (u64, [u8; 2]) {
         match self {
+            Self::Amd64Sysv(t) => t.ret_regs(call_ref),
+            Self::Amd64Apple(t) => t.ret_regs(call_ref),
+            Self::Amd64Win(t) => t.ret_regs(call_ref),
             Self::Arm64(t) => t.ret_regs(call_ref),
             Self::Arm64Apple(t) => t.ret_regs(call_ref),
         }
@@ -95,6 +111,9 @@ impl TargetSpec for Target {
 
     fn arg_regs(&self, call_ref: Ref) -> (u64, [u8; 2]) {
         match self {
+            Self::Amd64Sysv(t) => t.arg_regs(call_ref),
+            Self::Amd64Apple(t) => t.arg_regs(call_ref),
+            Self::Amd64Win(t) => t.arg_regs(call_ref),
             Self::Arm64(t) => t.arg_regs(call_ref),
             Self::Arm64Apple(t) => t.arg_regs(call_ref),
         }
@@ -102,6 +121,9 @@ impl TargetSpec for Target {
 
     fn mem_args(&self, op: Op) -> u8 {
         match self {
+            Self::Amd64Sysv(t) => t.mem_args(op),
+            Self::Amd64Apple(t) => t.mem_args(op),
+            Self::Amd64Win(t) => t.mem_args(op),
             Self::Arm64(t) => t.mem_args(op),
             Self::Arm64Apple(t) => t.mem_args(op),
         }
@@ -109,6 +131,9 @@ impl TargetSpec for Target {
 
     fn can_sel(&self) -> bool {
         match self {
+            Self::Amd64Sysv(t) => t.can_sel(),
+            Self::Amd64Apple(t) => t.can_sel(),
+            Self::Amd64Win(t) => t.can_sel(),
             Self::Arm64(t) => t.can_sel(),
             Self::Arm64Apple(t) => t.can_sel(),
         }
@@ -116,6 +141,9 @@ impl TargetSpec for Target {
 
     fn is_apple(&self) -> bool {
         match self {
+            Self::Amd64Sysv(t) => t.is_apple(),
+            Self::Amd64Apple(t) => t.is_apple(),
+            Self::Amd64Win(t) => t.is_apple(),
             Self::Arm64(t) => t.is_apple(),
             Self::Arm64Apple(t) => t.is_apple(),
         }
@@ -123,6 +151,9 @@ impl TargetSpec for Target {
 
     fn is_windows(&self) -> bool {
         match self {
+            Self::Amd64Sysv(t) => t.is_windows(),
+            Self::Amd64Apple(t) => t.is_windows(),
+            Self::Amd64Win(t) => t.is_windows(),
             Self::Arm64(t) => t.is_windows(),
             Self::Arm64Apple(t) => t.is_windows(),
         }
@@ -130,6 +161,9 @@ impl TargetSpec for Target {
 
     fn as_loc(&self) -> &'static str {
         match self {
+            Self::Amd64Sysv(t) => t.as_loc(),
+            Self::Amd64Apple(t) => t.as_loc(),
+            Self::Amd64Win(t) => t.as_loc(),
             Self::Arm64(t) => t.as_loc(),
             Self::Arm64Apple(t) => t.as_loc(),
         }
@@ -137,6 +171,9 @@ impl TargetSpec for Target {
 
     fn as_sym(&self) -> &'static str {
         match self {
+            Self::Amd64Sysv(t) => t.as_sym(),
+            Self::Amd64Apple(t) => t.as_sym(),
+            Self::Amd64Win(t) => t.as_sym(),
             Self::Arm64(t) => t.as_sym(),
             Self::Arm64Apple(t) => t.as_sym(),
         }
@@ -146,6 +183,9 @@ impl TargetSpec for Target {
 impl TargetBackend for Target {
     fn abi0(&self, fn_: &mut Fn, dbg: Option<&mut DebugCtx<'_>>) -> Result<(), CompileError> {
         match self {
+            Self::Amd64Sysv(t) => t.abi0(fn_, dbg),
+            Self::Amd64Apple(t) => t.abi0(fn_, dbg),
+            Self::Amd64Win(t) => t.abi0(fn_, dbg),
             Self::Arm64(t) => t.abi0(fn_, dbg),
             Self::Arm64Apple(t) => t.abi0(fn_, dbg),
         }
@@ -159,6 +199,9 @@ impl TargetBackend for Target {
         dbg: Option<&mut DebugCtx<'_>>,
     ) -> Result<(), CompileError> {
         match self {
+            Self::Amd64Sysv(t) => t.abi1(fn_, types, loop_info, dbg),
+            Self::Amd64Apple(t) => t.abi1(fn_, types, loop_info, dbg),
+            Self::Amd64Win(t) => t.abi1(fn_, types, loop_info, dbg),
             Self::Arm64(t) => t.abi1(fn_, types, loop_info, dbg),
             Self::Arm64Apple(t) => t.abi1(fn_, types, loop_info, dbg),
         }
@@ -172,6 +215,9 @@ impl TargetBackend for Target {
         dbg: Option<&mut DebugSink<'_>>,
     ) -> Result<(), CompileError> {
         match self {
+            Self::Amd64Sysv(t) => t.isel(fn_, use_info, emit_ctx, dbg),
+            Self::Amd64Apple(t) => t.isel(fn_, use_info, emit_ctx, dbg),
+            Self::Amd64Win(t) => t.isel(fn_, use_info, emit_ctx, dbg),
             Self::Arm64(t) => t.isel(fn_, use_info, emit_ctx, dbg),
             Self::Arm64Apple(t) => t.isel(fn_, use_info, emit_ctx, dbg),
         }
@@ -185,6 +231,9 @@ impl TargetBackend for Target {
         out: &mut dyn Write,
     ) -> Result<(), CompileError> {
         match self {
+            Self::Amd64Sysv(t) => t.emit_fn(fn_, cfg, emit_ctx, out),
+            Self::Amd64Apple(t) => t.emit_fn(fn_, cfg, emit_ctx, out),
+            Self::Amd64Win(t) => t.emit_fn(fn_, cfg, emit_ctx, out),
             Self::Arm64(t) => t.emit_fn(fn_, cfg, emit_ctx, out),
             Self::Arm64Apple(t) => t.emit_fn(fn_, cfg, emit_ctx, out),
         }
@@ -196,6 +245,9 @@ impl TargetBackend for Target {
         out: &mut dyn Write,
     ) -> Result<(), CompileError> {
         match self {
+            Self::Amd64Sysv(t) => t.emit_fin(emit_ctx, out),
+            Self::Amd64Apple(t) => t.emit_fin(emit_ctx, out),
+            Self::Amd64Win(t) => t.emit_fin(emit_ctx, out),
             Self::Arm64(t) => t.emit_fin(emit_ctx, out),
             Self::Arm64Apple(t) => t.emit_fin(emit_ctx, out),
         }

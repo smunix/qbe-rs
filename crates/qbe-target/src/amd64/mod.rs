@@ -1,14 +1,25 @@
-//! AMD64 (`amd64_sysv`, `amd64_apple`, `amd64_win`) register descriptors and ABI lowering.
+//! AMD64 (`amd64_sysv`, `amd64_apple`, `amd64_win`) backend.
 
+pub mod addr_match;
+pub mod emit;
+pub mod isel;
 pub mod reg;
 pub mod sysv;
 pub mod winabi;
 
-use qbe_ir::{Op, Ref, RegInfo, TargetKind, TargetSpec};
+use std::io::Write;
 
+use qbe_ir::{
+    CfgInfo, CompileError, DebugCtx, DebugSink, EmitContext, Fn, IndexVec, LoopInfo, Op, Ref,
+    RegInfo, TargetKind, TargetSpec, Typ, TypId, UseInfo,
+};
+
+use crate::amd64::emit::amd64_emit_fn;
+use crate::amd64::isel::amd64_isel;
 use crate::amd64::reg::{AMD64_SYSV_REG_INFO, AMD64_WIN_REG_INFO, amd64_memargs};
 use crate::amd64::sysv::{amd64_sysv_argregs, amd64_sysv_retregs};
 use crate::amd64::winabi::{amd64_winabi_argregs, amd64_winabi_retregs};
+use crate::backend::TargetBackend;
 
 /// AMD64 System V ELF target descriptor (`amd64_sysv`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
@@ -68,6 +79,61 @@ impl TargetSpec for Amd64Sysv {
     }
 }
 
+impl TargetBackend for Amd64Sysv {
+    fn abi0(&self, fn_: &mut Fn, _dbg: Option<&mut DebugCtx<'_>>) -> Result<(), CompileError> {
+        qbe_opt::elimsb(fn_);
+        Ok(())
+    }
+
+    fn abi1(
+        &self,
+        fn_: &mut Fn,
+        types: &IndexVec<TypId, Typ>,
+        loop_info: Option<&mut LoopInfo>,
+        dbg: Option<&mut DebugCtx<'_>>,
+    ) -> Result<(), CompileError> {
+        sysv::abi1(fn_, types, loop_info, dbg)
+    }
+
+    fn isel(
+        &self,
+        fn_: &mut Fn,
+        use_info: &mut UseInfo,
+        emit_ctx: &mut EmitContext,
+        dbg: Option<&mut DebugSink<'_>>,
+    ) -> Result<(), CompileError> {
+        amd64_isel(fn_, use_info, emit_ctx, false, dbg)
+    }
+
+    fn emit_fn(
+        &self,
+        fn_: &Fn,
+        cfg: &CfgInfo,
+        emit_ctx: &mut EmitContext,
+        out: &mut dyn Write,
+    ) -> Result<(), CompileError> {
+        amd64_emit_fn(
+            fn_,
+            cfg,
+            emit_ctx,
+            false,
+            false,
+            self.as_loc(),
+            self.as_sym(),
+            out,
+        )
+    }
+
+    fn emit_fin(
+        &self,
+        emit_ctx: &mut EmitContext,
+        out: &mut dyn Write,
+    ) -> Result<(), CompileError> {
+        emit_ctx.elf_emit_fin(out)?;
+        Ok(())
+    }
+}
+
 impl TargetSpec for Amd64Apple {
     fn kind(&self) -> TargetKind {
         TargetKind::Amd64Apple
@@ -114,6 +180,61 @@ impl TargetSpec for Amd64Apple {
     }
 }
 
+impl TargetBackend for Amd64Apple {
+    fn abi0(&self, fn_: &mut Fn, _dbg: Option<&mut DebugCtx<'_>>) -> Result<(), CompileError> {
+        qbe_opt::elimsb(fn_);
+        Ok(())
+    }
+
+    fn abi1(
+        &self,
+        fn_: &mut Fn,
+        types: &IndexVec<TypId, Typ>,
+        loop_info: Option<&mut LoopInfo>,
+        dbg: Option<&mut DebugCtx<'_>>,
+    ) -> Result<(), CompileError> {
+        sysv::abi1(fn_, types, loop_info, dbg)
+    }
+
+    fn isel(
+        &self,
+        fn_: &mut Fn,
+        use_info: &mut UseInfo,
+        emit_ctx: &mut EmitContext,
+        dbg: Option<&mut DebugSink<'_>>,
+    ) -> Result<(), CompileError> {
+        amd64_isel(fn_, use_info, emit_ctx, true, dbg)
+    }
+
+    fn emit_fn(
+        &self,
+        fn_: &Fn,
+        cfg: &CfgInfo,
+        emit_ctx: &mut EmitContext,
+        out: &mut dyn Write,
+    ) -> Result<(), CompileError> {
+        amd64_emit_fn(
+            fn_,
+            cfg,
+            emit_ctx,
+            true,
+            false,
+            self.as_loc(),
+            self.as_sym(),
+            out,
+        )
+    }
+
+    fn emit_fin(
+        &self,
+        emit_ctx: &mut EmitContext,
+        out: &mut dyn Write,
+    ) -> Result<(), CompileError> {
+        emit_ctx.macho_emit_fin(out)?;
+        Ok(())
+    }
+}
+
 impl TargetSpec for Amd64Win {
     fn kind(&self) -> TargetKind {
         TargetKind::Amd64Win
@@ -157,6 +278,61 @@ impl TargetSpec for Amd64Win {
 
     fn as_sym(&self) -> &'static str {
         ""
+    }
+}
+
+impl TargetBackend for Amd64Win {
+    fn abi0(&self, fn_: &mut Fn, _dbg: Option<&mut DebugCtx<'_>>) -> Result<(), CompileError> {
+        qbe_opt::elimsb(fn_);
+        Ok(())
+    }
+
+    fn abi1(
+        &self,
+        fn_: &mut Fn,
+        types: &IndexVec<TypId, Typ>,
+        loop_info: Option<&mut LoopInfo>,
+        dbg: Option<&mut DebugCtx<'_>>,
+    ) -> Result<(), CompileError> {
+        winabi::abi1(fn_, types, loop_info, dbg)
+    }
+
+    fn isel(
+        &self,
+        fn_: &mut Fn,
+        use_info: &mut UseInfo,
+        emit_ctx: &mut EmitContext,
+        dbg: Option<&mut DebugSink<'_>>,
+    ) -> Result<(), CompileError> {
+        amd64_isel(fn_, use_info, emit_ctx, false, dbg)
+    }
+
+    fn emit_fn(
+        &self,
+        fn_: &Fn,
+        cfg: &CfgInfo,
+        emit_ctx: &mut EmitContext,
+        out: &mut dyn Write,
+    ) -> Result<(), CompileError> {
+        amd64_emit_fn(
+            fn_,
+            cfg,
+            emit_ctx,
+            false,
+            true,
+            self.as_loc(),
+            self.as_sym(),
+            out,
+        )
+    }
+
+    fn emit_fin(
+        &self,
+        emit_ctx: &mut EmitContext,
+        out: &mut dyn Write,
+    ) -> Result<(), CompileError> {
+        emit_ctx.pe_emit_fin(out)?;
+        Ok(())
     }
 }
 
@@ -2004,6 +2180,1035 @@ mod abi {
             winabi::abi1(&mut fn_win_argv, &types, None, None).unwrap_err(),
             "amd64_win",
             "stray Argv without call",
+        );
+    }
+}
+
+#[cfg(test)]
+mod isel_emit {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    use qbe_ir::{
+        Addr, Align, Blk, Cls, CompileError, Con, EmitContext, Fn, IndexVec, Ins, Jmp, JmpKind,
+        Lnk, Op, Phi, Ref, Sym, SymKind, TargetKind, TargetSpec, Typ, TypId, ValCls,
+    };
+    use qbe_opt::{fillcfg, fillcost, filllive, fillloop, filluse, rega, simpl, simpljmp, spill};
+    use tempfile::tempdir;
+
+    use crate::amd64::addr_match::{amatch, build_def_table};
+    use crate::amd64::{Amd64Apple, Amd64Sysv, Amd64Win};
+    use crate::{Target, TargetBackend};
+
+    fn make_fn(name: &str, target: &impl TargetSpec) -> Fn {
+        let mut fn_ = Fn::new(name, Lnk::default());
+        fn_.bind_target_regs(target.reg_info());
+        fn_
+    }
+
+    fn run_backend_pipeline<T: TargetBackend>(
+        target: &T,
+        fn_: &mut Fn,
+        types: &IndexVec<TypId, Typ>,
+        emit_ctx: &mut EmitContext,
+    ) -> Result<String, CompileError> {
+        target.abi0(fn_, None)?;
+        let cfg = fillcfg(fn_, None);
+        let _ = filluse(fn_, &cfg);
+        target.abi1(fn_, types, None, None)?;
+        simpl(fn_);
+        let cfg = fillcfg(fn_, None);
+        let mut uses = filluse(fn_, &cfg);
+        target.isel(fn_, &mut uses, emit_ctx, None)?;
+        let cfg = fillcfg(fn_, None);
+        let mut live = filllive(fn_, &cfg, target, None);
+        let mut loops = fillloop(fn_, &cfg);
+        fillcost(fn_, &cfg, &loops, &mut live, None);
+        let reg_live = spill(fn_, &cfg, live, &loops, target, None)?;
+        rega(fn_, &cfg, &mut loops, reg_live, target, None)?;
+        let cfg = fillcfg(fn_, Some(&loops));
+        simpljmp(fn_, &cfg, &mut loops);
+        let cfg = fillcfg(fn_, Some(&loops));
+        let mut out = Vec::new();
+        target.emit_fn(fn_, &cfg, emit_ctx, &mut out)?;
+        Ok(String::from_utf8(out).expect("valid utf-8 assembly"))
+    }
+
+    fn run_clang_assemble(target_triple: &str, asm: &str) -> Vec<u8> {
+        let clang = std::env::var("QBE_CLANG").unwrap_or_else(|_| "clang".into());
+        let dir = tempdir().expect("create temp dir");
+        let obj_path = dir.path().join("out.o");
+        let mut child = Command::new(&clang)
+            .args(["-target", target_triple, "-c", "-x", "assembler", "-", "-o"])
+            .arg(&obj_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("failed to spawn {clang}: {e}"));
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin piped")
+            .write_all(asm.as_bytes())
+            .expect("write asm to clang stdin");
+        let output = child.wait_with_output().expect("wait for clang");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "clang failed for {target_triple}:\nstderr: {}\nasm:\n{asm}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "",
+            "unexpected clang warnings for {target_triple}"
+        );
+        std::fs::read(&obj_path).expect("read assembled object file")
+    }
+
+    #[test]
+    fn amd64_win_rejects_sext_call_and_tls() {
+        assert_eq!(
+            Target::from_kind(TargetKind::Amd64Sysv).unwrap(),
+            Target::Amd64Sysv(Amd64Sysv)
+        );
+        assert_eq!(
+            Target::from_kind(TargetKind::Amd64Apple).unwrap(),
+            Target::Amd64Apple(Amd64Apple)
+        );
+        assert_eq!(
+            Target::from_kind(TargetKind::Amd64Win).unwrap(),
+            Target::Amd64Win(Amd64Win)
+        );
+
+        let types: IndexVec<TypId, Typ> = IndexVec::new();
+        let assert_win_unsupported = |err: CompileError| match err {
+            CompileError::UnsupportedTargetFeature { target, feature } => {
+                assert_eq!(target, "amd64_win");
+                assert_eq!(feature, "extern/thread unsupported on amd64_win");
+            }
+            other => panic!("expected UnsupportedTargetFeature, got {other:?}"),
+        };
+
+        [SymKind::Ext, SymKind::Thr, SymKind::ExtThr]
+            .into_iter()
+            .for_each(|kind| {
+                let mut emit_ctx = EmitContext::new(TargetKind::Amd64Win);
+                let sym = emit_ctx.interner.intern("extfn");
+                let mut fn_ = make_fn("call_bad", &Amd64Win);
+                fn_.leaf = false;
+                let b0 = fn_.blks.push(Blk::new("start"));
+                fn_.start = b0;
+                let callee = Ref::Con(fn_.new_con(Con::addr(Sym { kind, id: sym }, 0)));
+                let res = Ref::Tmp(fn_.new_tmp(Some("r"), Cls::Kw));
+                fn_.blks[b0].ins = vec![Ins::new(Op::Call, ValCls::Kw, res, callee, Ref::None)];
+                fn_.blks[b0].jmp = Jmp::new(JmpKind::Retw, res);
+                let err =
+                    run_backend_pipeline(&Amd64Win, &mut fn_, &types, &mut emit_ctx).unwrap_err();
+                assert_win_unsupported(err);
+            });
+
+        [SymKind::Ext, SymKind::Thr, SymKind::ExtThr]
+            .into_iter()
+            .for_each(|kind| {
+                let mut emit_ctx = EmitContext::new(TargetKind::Amd64Win);
+                let sym = emit_ctx.interner.intern("extvar");
+                let mut fn_ = make_fn("addr_bad", &Amd64Win);
+                let b0 = fn_.blks.push(Blk::new("start"));
+                fn_.start = b0;
+                let c_addr = Ref::Con(fn_.new_con(Con::addr(Sym { kind, id: sym }, 0)));
+                let r = Ref::Tmp(fn_.new_tmp(Some("p"), Cls::Kl));
+                fn_.blks[b0].ins = vec![Ins::new(Op::Copy, ValCls::Kl, r, c_addr, Ref::None)];
+                fn_.blks[b0].jmp = Jmp::new(JmpKind::Retl, r);
+                let err =
+                    run_backend_pipeline(&Amd64Win, &mut fn_, &types, &mut emit_ctx).unwrap_err();
+                assert_win_unsupported(err);
+            });
+
+        let mut emit_ctx = EmitContext::new(TargetKind::Amd64Win);
+        let sym = emit_ctx.interner.intern("tlsvar");
+        let mut fn_load_thr = make_fn("load_thr", &Amd64Win);
+        let b0 = fn_load_thr.blks.push(Blk::new("start"));
+        fn_load_thr.start = b0;
+        let c_thr = Ref::Con(fn_load_thr.new_con(Con::addr(
+            Sym {
+                kind: SymKind::Thr,
+                id: sym,
+            },
+            0,
+        )));
+        let v = Ref::Tmp(fn_load_thr.new_tmp(Some("v"), Cls::Kw));
+        fn_load_thr.blks[b0].ins = vec![Ins::new(Op::Loadsw, ValCls::Kw, v, c_thr, Ref::None)];
+        fn_load_thr.blks[b0].jmp = Jmp::new(JmpKind::Retw, v);
+        let err =
+            run_backend_pipeline(&Amd64Win, &mut fn_load_thr, &types, &mut emit_ctx).unwrap_err();
+        assert_win_unsupported(err);
+    }
+
+    #[test]
+    fn amd64_addr_match_all_5_patterns() {
+        let mut emit_ctx = EmitContext::new(TargetKind::Amd64Sysv);
+        let sym1 = emit_ctx.interner.intern("sym1");
+        let sym2 = emit_ctx.interner.intern("sym2");
+
+        let mut fn_ = make_fn("addr_patterns", &Amd64Sysv);
+        let base_id = fn_.new_tmp(Some("base"), Cls::Kl);
+        let idx_id = fn_.new_tmp(Some("idx"), Cls::Kl);
+        let slot_a = fn_.new_tmp(Some("slot_a"), Cls::Kl);
+        let slot_b = fn_.new_tmp(Some("slot_b"), Cls::Kl);
+        fn_.tmps[slot_a].slot = Some(2);
+        fn_.tmps[slot_b].slot = Some(4);
+
+        let base = Ref::Tmp(base_id);
+        let idx = Ref::Tmp(idx_id);
+        let sa = Ref::Tmp(slot_a);
+        let sb = Ref::Tmp(slot_b);
+
+        let c2 = Ref::Con(fn_.get_con(2));
+        let c3 = Ref::Con(fn_.get_con(3));
+        let c4 = Ref::Con(fn_.get_con(4));
+        let c8 = Ref::Con(fn_.get_con(8));
+        let c12 = Ref::Con(fn_.get_con(12));
+        let c16 = Ref::Con(fn_.get_con(16));
+        let c24 = Ref::Con(fn_.get_con(24));
+        let cs1 = Ref::Con(fn_.new_con(Con::addr(
+            Sym {
+                kind: SymKind::Glo,
+                id: sym1,
+            },
+            0,
+        )));
+        let cs2 = Ref::Con(fn_.new_con(Con::addr(
+            Sym {
+                kind: SymKind::Glo,
+                id: sym2,
+            },
+            0,
+        )));
+
+        let t_mul4 = Ref::Tmp(fn_.new_tmp(Some("mul4"), Cls::Kl));
+        let t_bis4 = Ref::Tmp(fn_.new_tmp(Some("bis4"), Cls::Kl));
+        let t_pobis = Ref::Tmp(fn_.new_tmp(Some("pobis"), Cls::Kl));
+
+        let t_bi = Ref::Tmp(fn_.new_tmp(Some("bi"), Cls::Kl));
+        let t_pobi1 = Ref::Tmp(fn_.new_tmp(Some("pobi1"), Cls::Kl));
+
+        let t_mul8 = Ref::Tmp(fn_.new_tmp(Some("mul8"), Cls::Kl));
+        let t_pbis = Ref::Tmp(fn_.new_tmp(Some("pbis"), Cls::Kl));
+
+        let t_mul2 = Ref::Tmp(fn_.new_tmp(Some("mul2"), Cls::Kl));
+        let t_pois = Ref::Tmp(fn_.new_tmp(Some("pois"), Cls::Kl));
+
+        let t_pbi1 = Ref::Tmp(fn_.new_tmp(Some("pbi1"), Cls::Kl));
+
+        let t_b8 = Ref::Tmp(fn_.new_tmp(Some("b8"), Cls::Kl));
+        let t_b24 = Ref::Tmp(fn_.new_tmp(Some("b24"), Cls::Kl));
+        let t_i3 = Ref::Tmp(fn_.new_tmp(Some("i3"), Cls::Kl));
+        let t_i3_4 = Ref::Tmp(fn_.new_tmp(Some("i3_4"), Cls::Kl));
+        let t_fold = Ref::Tmp(fn_.new_tmp(Some("fold"), Cls::Kl));
+
+        let t_slot_swap = Ref::Tmp(fn_.new_tmp(Some("slot_swap"), Cls::Kl));
+        let t_slot_mul2 = Ref::Tmp(fn_.new_tmp(Some("slot_mul2"), Cls::Kl));
+        let t_slot_scaled = Ref::Tmp(fn_.new_tmp(Some("slot_scaled"), Cls::Kl));
+        let t_dual_slot = Ref::Tmp(fn_.new_tmp(Some("dual_slot"), Cls::Kl));
+
+        let t_s2_b = Ref::Tmp(fn_.new_tmp(Some("s2_b"), Cls::Kl));
+        let t_dual_sym = Ref::Tmp(fn_.new_tmp(Some("dual_sym"), Cls::Kl));
+
+        let t_shl2 = Ref::Tmp(fn_.new_tmp(Some("shl2"), Cls::Kl));
+        let t_add_shl = Ref::Tmp(fn_.new_tmp(Some("add_shl"), Cls::Kl));
+
+        let ins = vec![
+            Ins::new(Op::Mul, ValCls::Kl, t_mul4, idx, c4),
+            Ins::new(Op::Add, ValCls::Kl, t_bis4, base, t_mul4),
+            Ins::new(Op::Add, ValCls::Kl, t_pobis, c16, t_bis4),
+            Ins::new(Op::Add, ValCls::Kl, t_bi, base, idx),
+            Ins::new(Op::Add, ValCls::Kl, t_pobi1, c12, t_bi),
+            Ins::new(Op::Mul, ValCls::Kl, t_mul8, idx, c8),
+            Ins::new(Op::Add, ValCls::Kl, t_pbis, base, t_mul8),
+            Ins::new(Op::Mul, ValCls::Kl, t_mul2, idx, c2),
+            Ins::new(Op::Add, ValCls::Kl, t_pois, c24, t_mul2),
+            Ins::new(Op::Add, ValCls::Kl, t_pbi1, base, idx),
+            Ins::new(Op::Add, ValCls::Kl, t_b8, base, c8),
+            Ins::new(Op::Add, ValCls::Kl, t_b24, t_b8, c16),
+            Ins::new(Op::Add, ValCls::Kl, t_i3, idx, c3),
+            Ins::new(Op::Mul, ValCls::Kl, t_i3_4, t_i3, c4),
+            Ins::new(Op::Add, ValCls::Kl, t_fold, t_b24, t_i3_4),
+            Ins::new(Op::Add, ValCls::Kl, t_slot_swap, base, sa),
+            Ins::new(Op::Mul, ValCls::Kl, t_slot_mul2, sa, c2),
+            Ins::new(Op::Add, ValCls::Kl, t_slot_scaled, base, t_slot_mul2),
+            Ins::new(Op::Add, ValCls::Kl, t_dual_slot, sa, sb),
+            Ins::new(Op::Add, ValCls::Kl, t_s2_b, cs2, base),
+            Ins::new(Op::Add, ValCls::Kl, t_dual_sym, cs1, t_s2_b),
+            Ins::new(Op::Shl, ValCls::Kl, t_shl2, idx, c2),
+            Ins::new(Op::Add, ValCls::Kl, t_add_shl, base, t_shl2),
+        ];
+
+        let defs = build_def_table(&ins, fn_.tmps.len());
+
+        let mut a = Addr::default();
+        assert!(amatch(&mut a, &defs, t_pobis, &fn_));
+        assert_eq!(
+            a,
+            Addr {
+                offset: Con::int(16),
+                base,
+                index: idx,
+                scale: 4,
+            }
+        );
+
+        let mut a = Addr::default();
+        assert!(amatch(&mut a, &defs, t_pobi1, &fn_));
+        assert_eq!(
+            a,
+            Addr {
+                offset: Con::int(12),
+                base,
+                index: idx,
+                scale: 1,
+            }
+        );
+
+        let mut a = Addr::default();
+        assert!(amatch(&mut a, &defs, t_pbis, &fn_));
+        assert_eq!(
+            a,
+            Addr {
+                offset: Con::Undef,
+                base,
+                index: idx,
+                scale: 8,
+            }
+        );
+
+        let mut a = Addr::default();
+        assert!(amatch(&mut a, &defs, t_pois, &fn_));
+        assert_eq!(
+            a,
+            Addr {
+                offset: Con::int(24),
+                base: Ref::None,
+                index: idx,
+                scale: 2,
+            }
+        );
+
+        let mut a = Addr::default();
+        assert!(amatch(&mut a, &defs, t_pbi1, &fn_));
+        assert_eq!(
+            a,
+            Addr {
+                offset: Con::Undef,
+                base,
+                index: idx,
+                scale: 1,
+            }
+        );
+
+        let mut a = Addr::default();
+        assert!(amatch(&mut a, &defs, t_fold, &fn_));
+        assert_eq!(
+            a,
+            Addr {
+                offset: Con::int(36),
+                base,
+                index: idx,
+                scale: 4,
+            }
+        );
+
+        let mut a = Addr::default();
+        assert!(amatch(&mut a, &defs, t_slot_swap, &fn_));
+        assert_eq!(
+            a,
+            Addr {
+                offset: Con::Undef,
+                base: Ref::Slot(2),
+                index: base,
+                scale: 1,
+            }
+        );
+
+        let mut a = Addr::default();
+        assert!(!amatch(&mut a, &defs, t_slot_scaled, &fn_));
+
+        let mut a = Addr::default();
+        assert!(!amatch(&mut a, &defs, t_dual_slot, &fn_));
+
+        let mut a = Addr::default();
+        assert!(!amatch(&mut a, &defs, t_dual_sym, &fn_));
+
+        let mut a = Addr::default();
+        assert!(amatch(&mut a, &defs, t_add_shl, &fn_));
+        assert_eq!(
+            a,
+            Addr {
+                offset: Con::Undef,
+                base,
+                index: t_shl2,
+                scale: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn amd64_sysv_dark_ssa_and_align_gt_16_e2e() {
+        let mut types: IndexVec<TypId, Typ> = IndexVec::new();
+        let magic_tid = types.push(Typ::dark("magic".into(), Align::BYTE, 0));
+
+        let mut emit_ctx = EmitContext::new(TargetKind::Amd64Sysv);
+        let sym_ret = emit_ctx.interner.intern("ret");
+        let sym_test = emit_ctx.interner.intern("test");
+
+        let mut fn_ = make_fn("test", &Amd64Sysv);
+        fn_.lnk.export = true;
+        fn_.leaf = false;
+        let b_start = fn_.blks.push(Blk::new("start"));
+        let b_cal = fn_.blks.push(Blk::new("cal"));
+        let b_fin = fn_.blks.push(Blk::new("fin"));
+        fn_.start = b_start;
+
+        let p = Ref::Tmp(fn_.new_tmp(Some("p"), Cls::Kl));
+        let p1 = Ref::Tmp(fn_.new_tmp(Some("p1"), Cls::Kl));
+        let r1 = Ref::Tmp(fn_.new_tmp(Some("r1"), Cls::Kl));
+        let r2 = Ref::Tmp(fn_.new_tmp(Some("r2"), Cls::Kl));
+        let c = Ref::Tmp(fn_.new_tmp(Some("c"), Cls::Kw));
+        let c_m8 = Ref::Con(fn_.get_con(-8));
+        let c_ret = Ref::Con(fn_.new_con(Con::addr(
+            Sym {
+                kind: SymKind::Glo,
+                id: sym_ret,
+            },
+            0,
+        )));
+        let c_test = Ref::Con(fn_.new_con(Con::addr(
+            Sym {
+                kind: SymKind::Glo,
+                id: sym_test,
+            },
+            0,
+        )));
+
+        fn_.blks[b_start].ins = vec![
+            Ins::new(Op::Parc, ValCls::Kl, p, Ref::Type(magic_tid), Ref::None),
+            Ins::new(Op::Load, ValCls::Kl, r1, c_ret, Ref::None),
+            Ins::new(Op::Add, ValCls::Kl, p1, p, c_m8),
+            Ins::new(Op::Load, ValCls::Kl, r2, p1, Ref::None),
+            Ins::new(Op::Storel, ValCls::Kw, Ref::None, r2, c_ret),
+            Ins::new(Op::Ceql, ValCls::Kw, c, r1, r2),
+        ];
+        fn_.blks[b_start].jmp = Jmp::new(JmpKind::Jnz, c);
+        fn_.blks[b_start].s1 = Some(b_fin);
+        fn_.blks[b_start].s2 = Some(b_cal);
+
+        let dummy = Ref::Tmp(fn_.new_tmp(Some("i"), Cls::Kw));
+        fn_.blks[b_cal].ins = vec![Ins::new(Op::Call, ValCls::Kw, dummy, c_test, Ref::None)];
+        fn_.blks[b_cal].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        fn_.blks[b_cal].s1 = Some(b_fin);
+
+        fn_.blks[b_fin].jmp = Jmp::new(JmpKind::Ret0, Ref::None);
+
+        let asm = run_backend_pipeline(&Amd64Sysv, &mut fn_, &types, &mut emit_ctx).unwrap();
+        assert_eq!(emit_ctx.bb_id_base, 3);
+        assert_eq!(
+            asm,
+            concat!(
+                ".text\n",
+                ".globl test\n",
+                "test:\n",
+                "\tendbr64\n",
+                "\tpushq %rbp\n",
+                "\tmovq %rsp, %rbp\n",
+                "\tmovq ret(%rip), %rcx\n",
+                "\tmovq 8(%rbp), %rax\n",
+                "\tmovq %rax, ret(%rip)\n",
+                "\tcmpq %rax, %rcx\n",
+                "\tjz .Lbb2\n",
+                "\tcallq test\n",
+                ".Lbb2:\n",
+                "\tleave\n",
+                "\tret\n",
+                ".type test, @function\n",
+                ".size test, .-test\n",
+            )
+        );
+
+        let obj = run_clang_assemble("x86_64-unknown-linux-gnu", &asm);
+        assert_eq!(&obj[0..4], b"\x7fELF");
+        assert_eq!(obj[4], 2);
+        assert_eq!(u16::from_le_bytes([obj[18], obj[19]]), 62);
+
+        let target = Target::from_kind(TargetKind::Amd64Sysv).unwrap();
+        let align32_tid = types.push(Typ::dark("over32".into(), Align::from_log2(5).unwrap(), 32));
+        let mut fn_over = make_fn("bad_align", &target);
+        let ob0 = fn_over.blks.push(Blk::new("start"));
+        fn_over.start = ob0;
+        fn_over.rpo = vec![ob0];
+        let op = Ref::Tmp(fn_over.new_tmp(Some("p"), Cls::Kl));
+        fn_over.blks[ob0].ins = vec![Ins::new(
+            Op::Parc,
+            ValCls::Kl,
+            op,
+            Ref::Type(align32_tid),
+            Ref::None,
+        )];
+        fn_over.blks[ob0].jmp = Jmp::new(JmpKind::Ret0, Ref::None);
+        match target.abi1(&mut fn_over, &types, None, None).unwrap_err() {
+            CompileError::InvalidInput { context, message } => {
+                assert_eq!(context, "amd64_sysv");
+                assert_eq!(message, "sysv abi requires alignments of 16 or less");
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn amd64_sysv_apple_win_emit_and_clang_assemble() {
+        let types: IndexVec<TypId, Typ> = IndexVec::new();
+
+        let build_combo_fn = |target: &dyn TargetSpec, emit_ctx: &mut EmitContext| -> Fn {
+            let helper_sym = emit_ctx.interner.intern("helper");
+            let mut fn_ = Fn::new("combo", Lnk::default());
+            fn_.bind_target_regs(target.reg_info());
+            fn_.lnk.export = true;
+            fn_.leaf = false;
+
+            let b_start = fn_.blks.push(Blk::new("start"));
+            let b_loop = fn_.blks.push(Blk::new("loop"));
+            let b_exit = fn_.blks.push(Blk::new("exit"));
+            fn_.start = b_start;
+
+            let n = Ref::Tmp(fn_.new_tmp(Some("n"), Cls::Kw));
+            let x = Ref::Tmp(fn_.new_tmp(Some("x"), Cls::Kd));
+            let acc_phi = Ref::Tmp(fn_.new_tmp(Some("acc"), Cls::Kw));
+            let i_phi = Ref::Tmp(fn_.new_tmp(Some("i"), Cls::Kw));
+            let cmp_pos = Ref::Tmp(fn_.new_tmp(Some("cmp"), Cls::Kw));
+            let picked = Ref::Tmp(fn_.new_tmp(Some("picked"), Cls::Kw));
+            let acc_next = Ref::Tmp(fn_.new_tmp(Some("acc_next"), Cls::Kw));
+            let i_next = Ref::Tmp(fn_.new_tmp(Some("i_next"), Cls::Kw));
+            let keep = Ref::Tmp(fn_.new_tmp(Some("keep"), Cls::Kw));
+            let neg_x = Ref::Tmp(fn_.new_tmp(Some("neg_x"), Cls::Kd));
+            let ret_d = Ref::Tmp(fn_.new_tmp(Some("ret_d"), Cls::Kd));
+
+            let c0 = Ref::Con(fn_.get_con(0));
+            let c1 = Ref::Con(fn_.get_con(1));
+            let c7 = Ref::Con(fn_.get_con(7));
+            let c_helper = Ref::Con(fn_.new_con(Con::addr(
+                Sym {
+                    kind: SymKind::Glo,
+                    id: helper_sym,
+                },
+                0,
+            )));
+
+            fn_.blks[b_start].ins = vec![
+                Ins::new(Op::Par, ValCls::Kw, n, Ref::None, Ref::None),
+                Ins::new(Op::Par, ValCls::Kd, x, Ref::None, Ref::None),
+            ];
+            fn_.blks[b_start].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+            fn_.blks[b_start].s1 = Some(b_loop);
+
+            fn_.blks[b_loop].phis = vec![
+                Phi {
+                    to: acc_phi,
+                    cls: ValCls::Kw,
+                    args: vec![(b_start, c0), (b_loop, acc_next)],
+                },
+                Phi {
+                    to: i_phi,
+                    cls: ValCls::Kw,
+                    args: vec![(b_start, c0), (b_loop, i_next)],
+                },
+            ];
+            fn_.blks[b_loop].ins = vec![
+                Ins::new(Op::Csltw, ValCls::Kw, cmp_pos, i_phi, c7),
+                Ins::new(Op::Sel0, ValCls::Kw, Ref::None, cmp_pos, Ref::None),
+                Ins::new(Op::Sel1, ValCls::Kw, picked, i_phi, c7),
+                Ins::new(Op::Add, ValCls::Kw, acc_next, acc_phi, picked),
+                Ins::new(Op::Add, ValCls::Kw, i_next, i_phi, c1),
+                Ins::new(Op::Csltw, ValCls::Kw, keep, i_next, n),
+            ];
+            fn_.blks[b_loop].jmp = Jmp::new(JmpKind::Jnz, keep);
+            fn_.blks[b_loop].s1 = Some(b_loop);
+            fn_.blks[b_loop].s2 = Some(b_exit);
+
+            fn_.blks[b_exit].ins = vec![
+                Ins::new(Op::Neg, ValCls::Kd, neg_x, x, Ref::None),
+                Ins::new(Op::Arg, ValCls::Kw, Ref::None, acc_next, Ref::None),
+                Ins::new(Op::Arg, ValCls::Kd, Ref::None, neg_x, Ref::None),
+                Ins::new(Op::Call, ValCls::Kd, ret_d, c_helper, Ref::None),
+            ];
+            fn_.blks[b_exit].jmp = Jmp::new(JmpKind::Retd, ret_d);
+            fn_
+        };
+
+        let mut sysv_ctx = EmitContext::new(TargetKind::Amd64Sysv);
+        let mut fn_sysv = build_combo_fn(&Amd64Sysv, &mut sysv_ctx);
+        let mut sysv_asm =
+            run_backend_pipeline(&Amd64Sysv, &mut fn_sysv, &types, &mut sysv_ctx).unwrap();
+        let mut sysv_fin = Vec::new();
+        Amd64Sysv.emit_fin(&mut sysv_ctx, &mut sysv_fin).unwrap();
+        sysv_asm.push_str(&String::from_utf8(sysv_fin).unwrap());
+        assert_eq!(sysv_ctx.bb_id_base, fn_sysv.rpo.len() as u32);
+
+        let mut apple_ctx = EmitContext::new(TargetKind::Amd64Apple);
+        let mut fn_apple = build_combo_fn(&Amd64Apple, &mut apple_ctx);
+        let mut apple_asm =
+            run_backend_pipeline(&Amd64Apple, &mut fn_apple, &types, &mut apple_ctx).unwrap();
+        let tls_sym = apple_ctx.interner.intern("tls_sym");
+        let ext_sym = apple_ctx.interner.intern("ext_sym");
+        let mut fn_apple_tls = make_fn("get_tls_and_ext", &Amd64Apple);
+        fn_apple_tls.lnk.export = true;
+        fn_apple_tls.leaf = false;
+        let tb0 = fn_apple_tls.blks.push(Blk::new("start"));
+        fn_apple_tls.start = tb0;
+        let c_tls = Ref::Con(fn_apple_tls.new_con(Con::addr(
+            Sym {
+                kind: SymKind::Thr,
+                id: tls_sym,
+            },
+            0,
+        )));
+        let c_ext = Ref::Con(fn_apple_tls.new_con(Con::addr(
+            Sym {
+                kind: SymKind::Ext,
+                id: ext_sym,
+            },
+            0,
+        )));
+        let t_tls = Ref::Tmp(fn_apple_tls.new_tmp(Some("t"), Cls::Kl));
+        let t_ext = Ref::Tmp(fn_apple_tls.new_tmp(Some("e"), Cls::Kl));
+        let t_sum = Ref::Tmp(fn_apple_tls.new_tmp(Some("s"), Cls::Kl));
+        fn_apple_tls.blks[tb0].ins = vec![
+            Ins::new(Op::Copy, ValCls::Kl, t_tls, c_tls, Ref::None),
+            Ins::new(Op::Copy, ValCls::Kl, t_ext, c_ext, Ref::None),
+            Ins::new(Op::Add, ValCls::Kl, t_sum, t_tls, t_ext),
+        ];
+        fn_apple_tls.blks[tb0].jmp = Jmp::new(JmpKind::Retl, t_sum);
+        apple_asm.push_str(
+            &run_backend_pipeline(&Amd64Apple, &mut fn_apple_tls, &types, &mut apple_ctx).unwrap(),
+        );
+        let mut apple_fin = Vec::new();
+        Amd64Apple.emit_fin(&mut apple_ctx, &mut apple_fin).unwrap();
+        apple_asm.push_str(&String::from_utf8(apple_fin).unwrap());
+        assert_eq!(
+            apple_ctx.bb_id_base,
+            (fn_apple.rpo.len() + fn_apple_tls.rpo.len()) as u32
+        );
+
+        let mut win_ctx = EmitContext::new(TargetKind::Amd64Win);
+        let mut fn_win = build_combo_fn(&Amd64Win, &mut win_ctx);
+        let mut win_asm =
+            run_backend_pipeline(&Amd64Win, &mut fn_win, &types, &mut win_ctx).unwrap();
+        let mut win_fin = Vec::new();
+        Amd64Win.emit_fin(&mut win_ctx, &mut win_fin).unwrap();
+        win_asm.push_str(&String::from_utf8(win_fin).unwrap());
+        assert_eq!(win_ctx.bb_id_base, fn_win.rpo.len() as u32);
+
+        let sysv_obj = run_clang_assemble("x86_64-unknown-linux-gnu", &sysv_asm);
+        assert_eq!(&sysv_obj[0..4], b"\x7fELF");
+        assert_eq!(sysv_obj[4], 2);
+        assert_eq!(sysv_obj[5], 1);
+        assert_eq!(u16::from_le_bytes([sysv_obj[18], sysv_obj[19]]), 62);
+
+        let apple_obj = run_clang_assemble("x86_64-apple-darwin", &apple_asm);
+        assert_eq!(&apple_obj[0..4], &[0xcf, 0xfa, 0xed, 0xfe]);
+        assert_eq!(
+            u32::from_le_bytes([apple_obj[4], apple_obj[5], apple_obj[6], apple_obj[7]]),
+            0x0100_0007
+        );
+
+        let win_obj = run_clang_assemble("x86_64-pc-windows-gnu", &win_asm);
+        assert_eq!(u16::from_le_bytes([win_obj[0], win_obj[1]]), 0x8664);
+
+        assert_eq!(
+            sysv_asm,
+            concat!(
+                ".text\n",
+                ".globl combo\n",
+                "combo:\n",
+                "\tendbr64\n",
+                "\tpushq %rbp\n",
+                "\tmovq %rsp, %rbp\n",
+                "\tmovl $0, %eax\n",
+                "\tmovl $0, %ecx\n",
+                ".p2align 4\n",
+                ".Lbb2:\n",
+                "\tcmpl $7, %eax\n",
+                "\tmovl $7, %edx\n",
+                "\tcmovl %eax, %edx\n",
+                "\taddl %edx, %ecx\n",
+                "\taddl $1, %eax\n",
+                "\tcmpl %edi, %eax\n",
+                "\tjl .Lbb2\n",
+                "\tmovl %ecx, %edi\n",
+                "\txorpd .Lfp0(%rip), %xmm0\n",
+                "\tcallq helper\n",
+                "\tleave\n",
+                "\tret\n",
+                ".type combo, @function\n",
+                ".size combo, .-combo\n",
+                "/* floating point constants */\n",
+                ".section .rodata\n",
+                ".p2align 4\n",
+                ".Lfp0:\n",
+                "\t.quad -9223372036854775808\n",
+                "\t.quad 0\n\n",
+                ".section .note.GNU-stack,\"\",@progbits\n",
+            )
+        );
+        assert_eq!(
+            apple_asm,
+            concat!(
+                ".text\n",
+                ".globl _combo\n",
+                "_combo:\n",
+                "\tendbr64\n",
+                "\tpushq %rbp\n",
+                "\tmovq %rsp, %rbp\n",
+                "\tmovl $0, %eax\n",
+                "\tmovl $0, %ecx\n",
+                ".p2align 4\n",
+                "Lbb2:\n",
+                "\tcmpl $7, %eax\n",
+                "\tmovl $7, %edx\n",
+                "\tcmovl %eax, %edx\n",
+                "\taddl %edx, %ecx\n",
+                "\taddl $1, %eax\n",
+                "\tcmpl %edi, %eax\n",
+                "\tjl Lbb2\n",
+                "\tmovl %ecx, %edi\n",
+                "\txorpd Lfp0(%rip), %xmm0\n",
+                "\tcallq _helper\n",
+                "\tleave\n",
+                "\tret\n",
+                ".text\n",
+                ".globl _get_tls_and_ext\n",
+                "_get_tls_and_ext:\n",
+                "\tendbr64\n",
+                "\tpushq %rbp\n",
+                "\tmovq %rsp, %rbp\n",
+                "\tmovq _tls_sym@tlvp(%rip), %rdi\n",
+                "\tmovq (%rdi), %rax\n",
+                "\tcallq *%rax\n",
+                "\tmovq _ext_sym@gotpcrel(%rip), %rcx\n",
+                "\taddq %rcx, %rax\n",
+                "\tleave\n",
+                "\tret\n",
+                "/* floating point constants */\n",
+                ".section __TEXT,__literal16,16byte_literals\n",
+                ".p2align 4\n",
+                "Lfp0:\n",
+                "\t.quad -9223372036854775808\n",
+                "\t.quad 0\n\n",
+            )
+        );
+        assert_eq!(
+            win_asm,
+            concat!(
+                ".text\n",
+                ".globl combo\n",
+                "combo:\n",
+                "\tendbr64\n",
+                "\tpushq %rbp\n",
+                "\tmovq %rsp, %rbp\n",
+                "\tsubq $8, %rsp\n",
+                "\tpushq %rsi\n",
+                "\tmovl $0, %eax\n",
+                "\tmovl $0, %edx\n",
+                "Lbb2:\n",
+                "\tcmpl $7, %eax\n",
+                "\tmovl $7, %esi\n",
+                "\tcmovl %eax, %esi\n",
+                "\taddl %esi, %edx\n",
+                "\taddl $1, %eax\n",
+                "\tcmpl %ecx, %eax\n",
+                "\tjl Lbb2\n",
+                "\tmovl %edx, %ecx\n",
+                "\txorpd Lfp0(%rip), %xmm1\n",
+                "\tsubq $32, %rsp\n",
+                "\tcallq helper\n",
+                "\tsubq $-32, %rsp\n",
+                "\tpopq %rsi\n",
+                "\tleave\n",
+                "\tret\n",
+                "/* floating point constants */\n",
+                ".section .rodata\n",
+                ".p2align 4\n",
+                "Lfp0:\n",
+                "\t.quad -9223372036854775808\n",
+                "\t.quad 0\n\n",
+            )
+        );
+    }
+
+    #[test]
+    fn amd64_isel_fast_alloc_salign_overflow_and_sysv_relocs() {
+        use qbe_ir::{DebugFlags, DebugSink, MAX_ALLOC_BYTES, print_fn};
+
+        let mut emit_ctx = EmitContext::new(TargetKind::Amd64Sysv);
+        let mut fn_al = make_fn("fast_allocs", &Amd64Sysv);
+        let b0 = fn_al.blks.push(Blk::new("start"));
+        fn_al.start = b0;
+        let a4 = fn_al.new_tmp(Some("a4"), Cls::Kl);
+        let a8 = fn_al.new_tmp(Some("a8"), Cls::Kl);
+        let a16 = fn_al.new_tmp(Some("a16"), Cls::Kl);
+        let c5 = Ref::Con(fn_al.get_con(5));
+        let c9 = Ref::Con(fn_al.get_con(9));
+        let c17 = Ref::Con(fn_al.get_con(17));
+        fn_al.blks[b0].ins = vec![
+            Ins::new(Op::Alloc4, ValCls::Kl, Ref::Tmp(a4), c5, Ref::None),
+            Ins::new(Op::Alloc8, ValCls::Kl, Ref::Tmp(a8), c9, Ref::None),
+            Ins::new(Op::Alloc16, ValCls::Kl, Ref::Tmp(a16), c17, Ref::None),
+        ];
+        fn_al.blks[b0].jmp = Jmp::new(JmpKind::Ret0, Ref::Call(0));
+        let cfg = fillcfg(&mut fn_al, None);
+        let mut uses = filluse(&mut fn_al, &cfg);
+        let mut dbg_buf = Vec::new();
+        {
+            let mut sink = DebugSink {
+                flags: DebugFlags::I,
+                out: &mut dbg_buf,
+            };
+            Amd64Sysv
+                .isel(&mut fn_al, &mut uses, &mut emit_ctx, Some(&mut sink))
+                .unwrap();
+        }
+        assert_eq!(fn_al.tmps[a4].slot, Some(0));
+        assert_eq!(fn_al.tmps[a8].slot, Some(2));
+        assert_eq!(fn_al.tmps[a16].slot, Some(6));
+        assert_eq!(fn_al.slot, 14);
+        assert_eq!(fn_al.salign, Align::ALIGN16);
+        let mut expected_dbg = Vec::new();
+        writeln!(&mut expected_dbg, "\n> After instruction selection:").unwrap();
+        print_fn(&fn_al, &emit_ctx.interner, &mut expected_dbg).unwrap();
+        assert_eq!(
+            String::from_utf8(dbg_buf).unwrap(),
+            String::from_utf8(expected_dbg).unwrap()
+        );
+
+        let mut fn_oob = make_fn("oob_alloc", &Amd64Sysv);
+        let ob0 = fn_oob.blks.push(Blk::new("start"));
+        fn_oob.start = ob0;
+        let t_oob = fn_oob.new_tmp(Some("p"), Cls::Kl);
+        let c_oob = Ref::Con(fn_oob.get_con(MAX_ALLOC_BYTES as i64));
+        fn_oob.blks[ob0].ins = vec![Ins::new(
+            Op::Alloc16,
+            ValCls::Kl,
+            Ref::Tmp(t_oob),
+            c_oob,
+            Ref::None,
+        )];
+        fn_oob.blks[ob0].jmp = Jmp::new(JmpKind::Ret0, Ref::Call(0));
+        let oob_cfg = fillcfg(&mut fn_oob, None);
+        let mut oob_uses = filluse(&mut fn_oob, &oob_cfg);
+        match Amd64Sysv
+            .isel(&mut fn_oob, &mut oob_uses, &mut emit_ctx, None)
+            .unwrap_err()
+        {
+            CompileError::InvalidInput { context, message } => {
+                assert_eq!(context, "oob_alloc");
+                assert_eq!(message, format!("invalid alloc size {MAX_ALLOC_BYTES}"));
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+
+        let mut fn_cum = make_fn("cum_alloc", &Amd64Sysv);
+        fn_cum.slot = i32::MAX - 2;
+        let cb0 = fn_cum.blks.push(Blk::new("start"));
+        fn_cum.start = cb0;
+        let t_cum = fn_cum.new_tmp(Some("p"), Cls::Kl);
+        let c16 = Ref::Con(fn_cum.get_con(16));
+        fn_cum.blks[cb0].ins = vec![Ins::new(
+            Op::Alloc16,
+            ValCls::Kl,
+            Ref::Tmp(t_cum),
+            c16,
+            Ref::None,
+        )];
+        fn_cum.blks[cb0].jmp = Jmp::new(JmpKind::Ret0, Ref::Call(0));
+        let cum_cfg = fillcfg(&mut fn_cum, None);
+        let mut cum_uses = filluse(&mut fn_cum, &cum_cfg);
+        match Amd64Sysv
+            .isel(&mut fn_cum, &mut cum_uses, &mut emit_ctx, None)
+            .unwrap_err()
+        {
+            CompileError::InvalidInput { context, message } => {
+                assert_eq!(context, "cum_alloc");
+                assert_eq!(message, "alloc too large");
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+
+        let types: IndexVec<TypId, Typ> = IndexVec::new();
+        let mut sysv_ctx = EmitContext::new(TargetKind::Amd64Sysv);
+        let sym_extfn = sysv_ctx.interner.intern("extfn");
+        let sym_extv = sysv_ctx.interner.intern("extv");
+        let sym_thrv = sysv_ctx.interner.intern("thrv");
+        let sym_ethrv = sysv_ctx.interner.intern("ethrv");
+        let mut fn_rel = make_fn("sysv_relocs", &Amd64Sysv);
+        fn_rel.lnk.export = true;
+        fn_rel.leaf = false;
+        let rb0 = fn_rel.blks.push(Blk::new("start"));
+        fn_rel.start = rb0;
+        let p_f = Ref::Tmp(fn_rel.new_tmp(Some("f"), Cls::Ks));
+        let neg_f = Ref::Tmp(fn_rel.new_tmp(Some("nf"), Cls::Ks));
+        let t_ext = Ref::Tmp(fn_rel.new_tmp(Some("te"), Cls::Kl));
+        let t_thr = Ref::Tmp(fn_rel.new_tmp(Some("tt"), Cls::Kl));
+        let t_ethr = Ref::Tmp(fn_rel.new_tmp(Some("tet"), Cls::Kl));
+        let t_s1 = Ref::Tmp(fn_rel.new_tmp(Some("s1"), Cls::Kl));
+        let t_s2 = Ref::Tmp(fn_rel.new_tmp(Some("s2"), Cls::Kl));
+        let t_ret = Ref::Tmp(fn_rel.new_tmp(Some("rv"), Cls::Kl));
+        let c_extfn = Ref::Con(fn_rel.new_con(Con::addr(
+            Sym {
+                kind: SymKind::Ext,
+                id: sym_extfn,
+            },
+            0,
+        )));
+        let c_extv = Ref::Con(fn_rel.new_con(Con::addr(
+            Sym {
+                kind: SymKind::Ext,
+                id: sym_extv,
+            },
+            0,
+        )));
+        let c_thrv = Ref::Con(fn_rel.new_con(Con::addr(
+            Sym {
+                kind: SymKind::Thr,
+                id: sym_thrv,
+            },
+            0,
+        )));
+        let c_ethrv = Ref::Con(fn_rel.new_con(Con::addr(
+            Sym {
+                kind: SymKind::ExtThr,
+                id: sym_ethrv,
+            },
+            0,
+        )));
+        fn_rel.blks[rb0].ins = vec![
+            Ins::new(Op::Par, ValCls::Ks, p_f, Ref::None, Ref::None),
+            Ins::new(Op::Neg, ValCls::Ks, neg_f, p_f, Ref::None),
+            Ins::new(Op::Copy, ValCls::Kl, t_ext, c_extv, Ref::None),
+            Ins::new(Op::Copy, ValCls::Kl, t_thr, c_thrv, Ref::None),
+            Ins::new(Op::Copy, ValCls::Kl, t_ethr, c_ethrv, Ref::None),
+            Ins::new(Op::Add, ValCls::Kl, t_s1, t_ext, t_thr),
+            Ins::new(Op::Add, ValCls::Kl, t_s2, t_s1, t_ethr),
+            Ins::new(Op::Arg, ValCls::Kl, Ref::None, t_s2, Ref::None),
+            Ins::new(Op::Arg, ValCls::Ks, Ref::None, neg_f, Ref::None),
+            Ins::new(Op::Call, ValCls::Kl, t_ret, c_extfn, Ref::None),
+        ];
+        fn_rel.blks[rb0].jmp = Jmp::new(JmpKind::Retl, t_ret);
+
+        let mut asm = run_backend_pipeline(&Amd64Sysv, &mut fn_rel, &types, &mut sysv_ctx).unwrap();
+        let mut fin = Vec::new();
+        Amd64Sysv.emit_fin(&mut sysv_ctx, &mut fin).unwrap();
+        asm.push_str(&String::from_utf8(fin).unwrap());
+        assert_eq!(
+            asm,
+            concat!(
+                ".text\n",
+                ".globl sysv_relocs\n",
+                "sysv_relocs:\n",
+                "\tendbr64\n",
+                "\tpushq %rbp\n",
+                "\tmovq %rsp, %rbp\n",
+                "\txorps .Lfp0(%rip), %xmm0\n",
+                "\tmovq extv@gotpcrel(%rip), %rax\n",
+                "\tmovq %fs:0, %rcx\n",
+                "\tleaq thrv@tpoff(%rcx), %rcx\n",
+                "\tmovq %rcx, %rdx\n",
+                "\tmovq %fs:0, %rcx\n",
+                "\taddq ethrv@gottpoff(%rip), %rcx\n",
+                "\taddq %rdx, %rax\n",
+                "\tmovq %rax, %rdi\n",
+                "\taddq %rcx, %rdi\n",
+                "\tcallq extfn@plt\n",
+                "\tleave\n",
+                "\tret\n",
+                ".type sysv_relocs, @function\n",
+                ".size sysv_relocs, .-sysv_relocs\n",
+                "/* floating point constants */\n",
+                ".section .rodata\n",
+                ".p2align 4\n",
+                ".Lfp0:\n",
+                "\t.quad 2147483648\n",
+                "\t.quad 0\n\n",
+                ".section .note.GNU-stack,\"\",@progbits\n",
+            )
+        );
+        let obj = run_clang_assemble("x86_64-unknown-linux-gnu", &asm);
+        assert_eq!(&obj[0..4], b"\x7fELF");
+        assert_eq!(obj[4], 2);
+        assert_eq!(u16::from_le_bytes([obj[18], obj[19]]), 62);
+
+        let compile_sym_plus_reg = |target: &Target| -> String {
+            let mut ctx = EmitContext::new(target.kind());
+            let sym_a = ctx.interner.intern("a");
+            let mut f = Fn::new("f0", Lnk::default());
+            f.bind_target_regs(target.reg_info());
+            f.lnk.export = true;
+            let b = f.blks.push(Blk::new("start"));
+            f.start = b;
+            let o = Ref::Tmp(f.new_tmp(Some("o"), Cls::Kl));
+            let addr = Ref::Tmp(f.new_tmp(Some("addr"), Cls::Kl));
+            let ch = Ref::Tmp(f.new_tmp(Some("ch"), Cls::Kw));
+            let ca = Ref::Con(f.new_con(Con::addr(
+                Sym {
+                    kind: SymKind::Glo,
+                    id: sym_a,
+                },
+                0,
+            )));
+            f.blks[b].ins = vec![
+                Ins::new(Op::Par, ValCls::Kl, o, Ref::None, Ref::None),
+                Ins::new(Op::Add, ValCls::Kl, addr, ca, o),
+                Ins::new(Op::Loadub, ValCls::Kw, ch, addr, Ref::None),
+            ];
+            f.blks[b].jmp = Jmp::new(JmpKind::Retw, ch);
+            run_backend_pipeline(target, &mut f, &types, &mut ctx).unwrap()
+        };
+
+        assert_eq!(
+            compile_sym_plus_reg(&Target::Amd64Sysv(Amd64Sysv)),
+            concat!(
+                ".text\n",
+                ".globl f0\n",
+                "f0:\n",
+                "\tendbr64\n",
+                "\tleaq a(%rip), %rax\n",
+                "\tmovzbl (%rax, %rdi, 1), %eax\n",
+                "\tret\n",
+                ".type f0, @function\n",
+                ".size f0, .-f0\n",
+            )
+        );
+        assert_eq!(
+            compile_sym_plus_reg(&Target::Amd64Apple(Amd64Apple)),
+            concat!(
+                ".text\n",
+                ".globl _f0\n",
+                "_f0:\n",
+                "\tendbr64\n",
+                "\tleaq _a(%rip), %rax\n",
+                "\tmovzbl (%rax, %rdi, 1), %eax\n",
+                "\tret\n",
+            )
+        );
+        assert_eq!(
+            compile_sym_plus_reg(&Target::Amd64Win(Amd64Win)),
+            concat!(
+                ".text\n",
+                ".globl f0\n",
+                "f0:\n",
+                "\tendbr64\n",
+                "\tleaq a(%rip), %rax\n",
+                "\tmovzbl (%rax, %rcx, 1), %eax\n",
+                "\tret\n",
+            )
         );
     }
 }

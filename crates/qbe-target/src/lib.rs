@@ -1,4 +1,4 @@
-//! Target-specific ABI lowering, instruction selection, and assembly emission.
+//! Target-specific ABI lowering, instruction selection, and GAS emission.
 
 pub mod amd64;
 pub mod arm64;
