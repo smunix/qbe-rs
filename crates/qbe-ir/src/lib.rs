@@ -1,161 +1,44 @@
 //! Target-agnostic QBE intermediate representation.
 
 pub mod align;
+pub mod analysis;
 pub mod arena;
 pub mod bitset;
+pub mod emit_ctx;
 pub mod error;
 pub mod intern;
+pub mod ir;
 pub mod jmp;
 pub mod op;
+pub mod print;
+pub mod target_spec;
 pub mod typ;
 
-use std::fmt;
-use std::str::FromStr;
-
 pub use align::{Align, MAX_ALLOC_BYTES, SLOT_UNIT_BYTES, alloc_op_for_align, slot_units_for_size};
+pub use analysis::{
+    Alias, AliasInfo, AliasKind, CfgInfo, DomInfo, LiveInfo, LoopInfo, RegLiveInfo, TmpUses,
+    UseInfo, UseSite,
+};
 pub use arena::{
     BlkId, ConId, Idx, IndexVec, InsIdx, MemId, N_ALIGN, PhiIdx, SecondaryMap, SymId, TMP0, TmpId,
     TypId,
 };
 pub use bitset::{BitSet, BitSetOnes};
+pub use emit_ctx::{EmitContext, FpConst};
 pub use error::{CompileError, ParseErrorKind};
 pub use intern::StringInterner;
+pub use ir::{
+    Addr, Blk, Con, DataDef, DataItem, DataWidth, FloatKind, Fn, Ins, InsBuf, Jmp, Lnk, Module,
+    ModuleItem, Phi, Ref, RegHint, Sym, SymKind, Tmp, Width, igroup,
+};
 pub use jmp::{ALL_JMPS, JmpKind, NJMP};
 pub use op::{
     ALL_OPS, AMD64_OP_TABLE, Amd64OpInfo, Cls, CmpF, CmpI, CmpKind, N_CMP, N_CMP_F, N_CMP_I, N_OP,
     N_PUB_OP, OP_TABLE, Op, OpDesc, OpFlags, RV64_OP_IMM, ValCls,
 };
+pub use print::{DebugCtx, DebugFlags, DebugSink, print_con, print_fn, print_ref};
+pub use target_spec::{RegInfo, TargetKind, TargetSpec};
 pub use typ::{Arm64Hfa, Field, FieldKind, FlatField, FlatFieldIter, Typ};
-
-/// Closed set of supported QBE compilation targets.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub enum TargetKind {
-    Amd64Sysv,
-    Amd64Apple,
-    Amd64Win,
-    Arm64,
-    Arm64Apple,
-    Rv64,
-}
-
-impl TargetKind {
-    pub const ALL: [Self; 6] = [
-        Self::Amd64Sysv,
-        Self::Amd64Apple,
-        Self::Amd64Win,
-        Self::Arm64,
-        Self::Arm64Apple,
-        Self::Rv64,
-    ];
-
-    #[inline]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Amd64Sysv => "amd64_sysv",
-            Self::Amd64Apple => "amd64_apple",
-            Self::Amd64Win => "amd64_win",
-            Self::Arm64 => "arm64",
-            Self::Arm64Apple => "arm64_apple",
-            Self::Rv64 => "rv64",
-        }
-    }
-
-    #[inline]
-    pub const fn as_loc(self) -> &'static str {
-        match self {
-            Self::Amd64Sysv | Self::Arm64 | Self::Rv64 => ".L",
-            Self::Amd64Apple | Self::Amd64Win | Self::Arm64Apple => "L",
-        }
-    }
-
-    #[inline]
-    pub const fn as_sym(self) -> &'static str {
-        match self {
-            Self::Amd64Apple | Self::Arm64Apple => "_",
-            Self::Amd64Sysv | Self::Amd64Win | Self::Arm64 | Self::Rv64 => "",
-        }
-    }
-
-    #[inline]
-    pub const fn is_apple(self) -> bool {
-        matches!(self, Self::Amd64Apple | Self::Arm64Apple)
-    }
-
-    #[inline]
-    pub const fn is_windows(self) -> bool {
-        matches!(self, Self::Amd64Win)
-    }
-
-    #[inline]
-    pub const fn can_sel(self) -> bool {
-        matches!(self, Self::Amd64Sysv | Self::Amd64Apple | Self::Amd64Win)
-    }
-
-    #[inline]
-    pub const fn default_for_host() -> Self {
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        {
-            Self::Arm64Apple
-        }
-        #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
-        {
-            Self::Arm64
-        }
-        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
-        {
-            Self::Amd64Apple
-        }
-        #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
-        {
-            Self::Amd64Win
-        }
-        #[cfg(all(
-            target_arch = "x86_64",
-            not(target_os = "macos"),
-            not(target_os = "windows")
-        ))]
-        {
-            Self::Amd64Sysv
-        }
-        #[cfg(target_arch = "riscv64")]
-        {
-            Self::Rv64
-        }
-        #[cfg(not(any(
-            target_arch = "aarch64",
-            target_arch = "x86_64",
-            target_arch = "riscv64"
-        )))]
-        {
-            Self::Amd64Sysv
-        }
-    }
-}
-
-impl fmt::Display for TargetKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
-impl FromStr for TargetKind {
-    type Err = CompileError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "amd64_sysv" => Ok(Self::Amd64Sysv),
-            "amd64_apple" => Ok(Self::Amd64Apple),
-            "amd64_win" => Ok(Self::Amd64Win),
-            "arm64" => Ok(Self::Arm64),
-            "arm64_apple" => Ok(Self::Arm64Apple),
-            "rv64" => Ok(Self::Rv64),
-            _ => Err(CompileError::InvalidInput {
-                context: "target".into(),
-                message: format!("unknown target '{s}'"),
-            }),
-        }
-    }
-}
 
 #[cfg(test)]
 mod core_primitives {
@@ -1434,5 +1317,918 @@ mod core_primitives {
         let actual_err_msgs: Vec<String> = errors.iter().map(|(e, _)| e.to_string()).collect();
         let expected_err_msgs: Vec<String> = errors.iter().map(|(_, s)| (*s).to_owned()).collect();
         assert_eq!(actual_err_msgs, expected_err_msgs);
+    }
+}
+
+#[cfg(test)]
+mod ir_model_and_emit_ctx {
+    use crate::align::Align;
+    use crate::analysis::{
+        Alias, AliasInfo, AliasKind, CfgInfo, DomInfo, LiveInfo, LoopInfo, RegLiveInfo, TmpUses,
+        UseInfo, UseSite,
+    };
+    use crate::arena::{BlkId, ConId, InsIdx, SecondaryMap, TMP0, TmpId};
+    use crate::bitset::BitSet;
+    use crate::emit_ctx::{EmitContext, FpConst};
+    use crate::error::CompileError;
+    use crate::intern::StringInterner;
+    use crate::ir::{
+        Addr, Blk, Con, DataDef, DataItem, DataWidth, FloatKind, Fn, Ins, InsBuf, Jmp, Lnk, Module,
+        ModuleItem, Phi, Ref, RegHint, Sym, SymKind, Width, igroup,
+    };
+    use crate::jmp::JmpKind;
+    use crate::op::{Cls, Op, ValCls};
+    use crate::print::{DebugCtx, DebugFlags, DebugSink, print_fn, print_ref};
+    use crate::target_spec::{RegInfo, TargetKind, TargetSpec};
+
+    struct DummyTarget;
+
+    impl TargetSpec for DummyTarget {
+        fn kind(&self) -> TargetKind {
+            TargetKind::Amd64Sysv
+        }
+        fn name(&self) -> &'static str {
+            self.kind().name()
+        }
+        fn reg_info(&self) -> RegInfo {
+            RegInfo {
+                gpr0: 1,
+                ngpr: 16,
+                fpr0: 17,
+                nfpr: 15,
+                rglob: 0b11,
+                nrglob: 2,
+                rsave: &[1, 2],
+                nrsave: [9, 15],
+            }
+        }
+        fn ret_regs(&self, _call_ref: Ref) -> (u64, [u8; 2]) {
+            (1 << 1, [1, 0])
+        }
+        fn arg_regs(&self, _call_ref: Ref) -> (u64, [u8; 2]) {
+            (1 << 2, [1, 0])
+        }
+        fn mem_args(&self, _op: Op) -> u8 {
+            0
+        }
+        fn can_sel(&self) -> bool {
+            self.kind().can_sel()
+        }
+        fn is_apple(&self) -> bool {
+            self.kind().is_apple()
+        }
+        fn is_windows(&self) -> bool {
+            self.kind().is_windows()
+        }
+        fn as_loc(&self) -> &'static str {
+            self.kind().as_loc()
+        }
+        fn as_sym(&self) -> &'static str {
+            self.kind().as_sym()
+        }
+    }
+
+    #[test]
+    fn fn_new_con_dedup_starts_at_con1_and_distinguishes_float_kind() {
+        let mut func = Fn::new("demo", Lnk::default());
+        assert_eq!(func.tmps.len(), TMP0 as usize);
+        assert!(func.tmps.iter().all(|t| t.cls == Cls::Kx));
+        assert!(!func.regs_bound);
+        assert!(func.leaf);
+        assert_eq!(
+            func.cons.as_slice(),
+            &[
+                Con::Bits {
+                    bits: 0xdead_dead,
+                    flt: FloatKind::Int,
+                },
+                Con::Bits {
+                    bits: 0,
+                    flt: FloatKind::Int,
+                },
+            ]
+        );
+
+        let dead_id = func.new_con(Con::Bits {
+            bits: 0xdead_dead,
+            flt: FloatKind::Int,
+        });
+        assert_eq!(dead_id, ConId(2));
+        assert_eq!(
+            func.new_con(Con::Bits {
+                bits: 0xdead_dead,
+                flt: FloatKind::Int,
+            }),
+            ConId(2)
+        );
+        assert_eq!(func.get_con(0), ConId(1));
+
+        let one_bits = 1.0_f64.to_bits();
+        let int_id = func.new_con(Con::Bits {
+            bits: one_bits,
+            flt: FloatKind::Int,
+        });
+        let dbl_id = func.new_con(Con::Bits {
+            bits: one_bits,
+            flt: FloatKind::Double,
+        });
+        let sng_id = func.new_con(Con::Bits {
+            bits: one_bits,
+            flt: FloatKind::Single,
+        });
+        assert_eq!([int_id, dbl_id, sng_id], [ConId(3), ConId(4), ConId(5)]);
+        assert_eq!(func.new_con(Con::double(1.0)), ConId(4));
+        assert_eq!(func.get_con(one_bits as i64), ConId(3));
+
+        let t0 = func.new_tmp(Some("isel"), Cls::Kl);
+        let t1 = func.new_tmp(None, Cls::Kw);
+        assert_eq!([t0, t1], [TmpId(64), TmpId(65)]);
+        assert_eq!(func.tmps[t0].name, "isel.1");
+        assert_eq!(func.tmps[t0].cls, Cls::Kl);
+        assert_eq!(func.tmps[t0].slot, None);
+        assert_eq!(func.tmps[t0].width, Width::Full);
+        assert_eq!(func.tmps[t0].hint, RegHint::default());
+        assert_eq!(func.tmps[t1].name, "");
+
+        let target = DummyTarget;
+        func.bind_target_regs(target.reg_info());
+        assert!(func.regs_bound);
+        assert_eq!(func.tmps[TmpId(1)].cls, Cls::Kl);
+        assert_eq!(func.tmps[TmpId(16)].cls, Cls::Kl);
+        assert_eq!(func.tmps[TmpId(17)].cls, Cls::Kd);
+        assert_eq!(func.tmps[TmpId(31)].cls, Cls::Kd);
+        assert_eq!(func.tmps[TmpId(32)].cls, Cls::Kl);
+
+        let mut interner = StringInterner::new();
+        let sym_a = Sym {
+            kind: SymKind::Glo,
+            id: interner.intern("foo"),
+        };
+        let sym_b = Sym {
+            kind: SymKind::Ext,
+            id: interner.intern("bar"),
+        };
+        let mut acc = Con::Undef;
+        assert!(Fn::add_con(&mut acc, &Con::addr(sym_a, 8), 1));
+        assert_eq!(acc, Con::addr(sym_a, 8));
+        assert!(Fn::add_con(&mut acc, &Con::int(4), 2));
+        assert_eq!(acc, Con::addr(sym_a, 16));
+        assert!(!Fn::add_con(&mut acc, &Con::addr(sym_b, 0), 1));
+        assert_eq!(acc, Con::addr(sym_a, 16));
+        let mut scaled_sym = Con::int(0);
+        assert!(!Fn::add_con(&mut scaled_sym, &Con::addr(sym_a, 4), 2));
+
+        let b0 = func.blks.push(Blk::new("start"));
+        let blks = &func.blks;
+        let tmps = &mut func.tmps;
+        let cons = &mut func.cons;
+        let mems = &mut func.mems;
+        assert_eq!(blks[b0].name, "start");
+        let _ = tmps.len();
+        let _ = cons.len();
+        let mid = mems.push(Addr {
+            offset: Con::int(8),
+            base: Ref::Tmp(t0),
+            index: Ref::None,
+            scale: 1,
+        });
+        assert_eq!(mems[mid].scale, 1);
+
+        let module = Module {
+            filename: "unit.ssa".into(),
+            types: Default::default(),
+            items: vec![ModuleItem::Func(func)],
+        };
+        assert_eq!(module.filename, "unit.ssa");
+        assert_eq!(module.items.len(), 1);
+    }
+
+    #[test]
+    fn ins_buf_reverse_emit_idx_patch_pop_finish_and_igroup() {
+        let mut buf = InsBuf::with_capacity(4);
+        assert!(buf.is_empty());
+        assert_eq!(buf.len(), 0);
+
+        let i_add = Ins::new(
+            Op::Add,
+            ValCls::Kw,
+            Ref::Tmp(TmpId(64)),
+            Ref::Tmp(TmpId(65)),
+            Ref::None,
+        );
+        let idx = buf.emit_idx(i_add);
+        assert_eq!(idx, 0);
+        let i_setup = Ins::new(
+            Op::Copy,
+            ValCls::Kw,
+            Ref::Tmp(TmpId(65)),
+            Ref::Con(ConId(1)),
+            Ref::None,
+        );
+        buf.emit(i_setup);
+        let i_discard = Ins::nop();
+        buf.emit(i_discard);
+        assert_eq!(buf.len(), 3);
+        assert_eq!(buf.pop(), Some(i_discard));
+        assert_eq!(buf.len(), 2);
+
+        buf[idx].arg[1] = Ref::Con(ConId(1));
+        assert_eq!(buf[idx].arg[1], Ref::Con(ConId(1)));
+
+        let finished = buf.finish();
+        assert_eq!(
+            finished,
+            vec![
+                i_setup,
+                Ins::new(
+                    Op::Add,
+                    ValCls::Kw,
+                    Ref::Tmp(TmpId(64)),
+                    Ref::Tmp(TmpId(65)),
+                    Ref::Con(ConId(1)),
+                ),
+            ]
+        );
+
+        assert_eq!(
+            Ins::new(Op::Load, ValCls::Kd, Ref::None, Ref::None, Ref::None).load_size(),
+            Some(8)
+        );
+        assert_eq!(
+            Ins::new(Op::Loadsb, ValCls::Kw, Ref::None, Ref::None, Ref::None).load_size(),
+            Some(1)
+        );
+        assert_eq!(
+            Ins::new(Op::Storeh, ValCls::Kw, Ref::None, Ref::None, Ref::None).store_size(),
+            Some(2)
+        );
+        assert_eq!(i_add.load_size(), None);
+        assert_eq!(i_add.store_size(), None);
+
+        let mk = |op: Op| Ins::new(op, ValCls::Kl, Ref::None, Ref::None, Ref::None);
+        let seq = vec![
+            mk(Op::Par),
+            mk(Op::Parc),
+            mk(Op::Add),
+            mk(Op::Blit0),
+            mk(Op::Blit1),
+            mk(Op::Arg),
+            mk(Op::Argc),
+            mk(Op::Call),
+            mk(Op::Sel0),
+            mk(Op::Sel1),
+            mk(Op::Sel1),
+            mk(Op::Sub),
+        ];
+        assert_eq!(igroup(&seq, 0), 0..2);
+        assert_eq!(igroup(&seq, 1), 0..2);
+        assert_eq!(igroup(&seq, 2), 2..3);
+        assert_eq!(igroup(&seq, 3), 3..5);
+        assert_eq!(igroup(&seq, 4), 3..5);
+        assert_eq!(igroup(&seq, 5), 5..8);
+        assert_eq!(igroup(&seq, 6), 5..8);
+        assert_eq!(igroup(&seq, 7), 5..8);
+        assert_eq!(igroup(&seq, 8), 8..11);
+        assert_eq!(igroup(&seq, 9), 8..11);
+        assert_eq!(igroup(&seq, 10), 8..11);
+        assert_eq!(igroup(&seq, 11), 11..12);
+    }
+
+    #[test]
+    fn use_info_auto_grows_and_live_info_transitions_to_reg_live() {
+        let mut uses = UseInfo::with_len(65);
+        assert_eq!(uses.nuse(TmpId(64)), 0);
+        assert_eq!(uses.ndef(TmpId(70)), 1);
+        assert_eq!(uses.nuse(TmpId(70)), 1);
+
+        uses.chuse(Ref::Con(ConId(1)), -1);
+        assert_eq!(uses.tmps.len(), 65);
+
+        uses.chuse(Ref::Tmp(TmpId(70)), -1);
+        assert_eq!(uses.nuse(TmpId(70)), 0);
+        assert_eq!(
+            uses.tmps[TmpId(70)],
+            TmpUses {
+                def: None,
+                def_blk: None,
+                ndef: 1,
+                nuse: 0,
+                uses: Vec::new(),
+            }
+        );
+
+        let site = UseSite::Ins(BlkId(0), InsIdx(3));
+        let mut empty_uses = UseInfo::new();
+        empty_uses.add_use(TmpId(0), site);
+        empty_uses.add_use(TmpId(TMP0 - 1), site);
+        assert!(empty_uses.tmps.is_empty());
+
+        uses.add_use(TmpId(0), site);
+        uses.add_use(TmpId(TMP0 - 1), site);
+        assert_eq!(uses.tmps[TmpId(0)], TmpUses::default());
+        assert_eq!(uses.tmps[TmpId(TMP0 - 1)], TmpUses::default());
+
+        uses.add_use(TmpId(72), site);
+        assert_eq!(
+            uses.tmps[TmpId(72)],
+            TmpUses {
+                def: None,
+                def_blk: None,
+                ndef: 0,
+                nuse: 1,
+                uses: vec![site],
+            }
+        );
+        assert_eq!(
+            uses.tmps[TmpId(72)].nuse as usize,
+            uses.tmps[TmpId(72)].uses.len()
+        );
+
+        let site2 = UseSite::Jmp(BlkId(1));
+        uses.add_use(TmpId(72), site2);
+        assert_eq!(uses.tmps[TmpId(72)].nuse, 2);
+        assert_eq!(uses.tmps[TmpId(72)].uses, vec![site, site2]);
+        assert_eq!(
+            uses.tmps[TmpId(72)].nuse as usize,
+            uses.tmps[TmpId(72)].uses.len()
+        );
+
+        let mut cfg = CfgInfo::default();
+        cfg.preds.set(BlkId(1), vec![BlkId(0)]);
+        assert_eq!(cfg.preds[BlkId(1)], vec![BlkId(0)]);
+
+        let mut dom = DomInfo::default();
+        dom.idom.set(BlkId(1), Some(BlkId(0)));
+        dom.dom_children.set(BlkId(0), vec![BlkId(1)]);
+        dom.fron.set(BlkId(1), vec![BlkId(0)]);
+        dom.depth.set(BlkId(1), 1);
+        assert_eq!(dom.idom[BlkId(1)], Some(BlkId(0)));
+        assert_eq!(dom.depth[BlkId(1)], 1);
+
+        assert!(AliasKind::Loc.is_stack());
+        assert!(AliasKind::Esc.is_stack());
+        assert!(!AliasKind::Bot.is_stack());
+        assert!(!AliasKind::Con.is_stack());
+        assert!(!AliasKind::Sym.is_stack());
+        assert!(!AliasKind::Unk.is_stack());
+
+        let mut alias_info = AliasInfo::default();
+        let al = Alias {
+            kind: AliasKind::Loc,
+            base: Some(TmpId(64)),
+            offset: 0,
+            sym: None,
+            loc_size: 8,
+            loc_mask: 0xff,
+            slot: Some(TmpId(64)),
+        };
+        alias_info.aliases.set(TmpId(64), al);
+        assert_eq!(alias_info.aliases[TmpId(64)], al);
+
+        let mut loop_info = LoopInfo::default();
+        loop_info.weight.set(BlkId(0), 10);
+        assert_eq!(loop_info.weight[BlkId(0)], 10);
+
+        let mut b_in = BitSet::new(128);
+        b_in.set(1);
+        b_in.set(64);
+        let mut b_out = BitSet::new(128);
+        b_out.set(2);
+        let live = LiveInfo {
+            in_: SecondaryMap::with_len(1, b_in.clone()),
+            out_: SecondaryMap::with_len(1, b_out.clone()),
+            gen_: SecondaryMap::with_len(1, BitSet::new(128)),
+            nlive: SecondaryMap::with_len(1, [2, 0]),
+        };
+        let reg_live: RegLiveInfo = live.into_reg_live();
+        assert_eq!(reg_live.in_[BlkId(0)], b_in);
+        assert_eq!(reg_live.out_[BlkId(0)], b_out);
+    }
+
+    #[test]
+    fn emit_ctx_fp_pool_elf_macho_pe_and_dbg_files() {
+        let mut elf = EmitContext::new(TargetKind::Amd64Sysv);
+        assert_eq!(elf.bb_id_base, 0);
+        assert_eq!(elf.cur_dbg_file, 0);
+
+        let f4 = 1.5_f32.to_bits() as u64;
+        let f8 = 2.5_f64.to_bits();
+        let mask16 = 0x8000_0000_0000_0000_u64;
+
+        assert_eq!(elf.stash_bits(f4, 4), 0);
+        assert_eq!(elf.stash_bits(f4, 4), 0);
+        assert_eq!(elf.stash_bits(f8, 8), 1);
+        assert_eq!(elf.stash_bits(mask16, 16), 2);
+        assert_eq!(elf.stash_bits(mask16, 8), 2);
+        assert_eq!(
+            elf.fp_pool,
+            vec![
+                FpConst { bits: f4, size: 4 },
+                FpConst { bits: f8, size: 8 },
+                FpConst {
+                    bits: mask16,
+                    size: 16
+                },
+            ]
+        );
+
+        let mut out = Vec::new();
+        elf.elf_emit_fin(&mut out).unwrap();
+        let expected_elf = format!(
+            "/* floating point constants */\n\
+             .section .rodata\n\
+             .p2align 4\n\
+             .Lfp2:\n\
+             \t.quad {}\n\
+             \t.quad 0\n\n\
+             .section .rodata\n\
+             .p2align 3\n\
+             .Lfp1:\n\
+             \t.quad {} /* 2.500000 */\n\n\
+             .section .rodata\n\
+             .p2align 2\n\
+             .Lfp0:\n\
+             \t.int {} /* 1.500000 */\n\n\
+             .section .note.GNU-stack,\"\",@progbits\n",
+            mask16 as i64, f8 as i64, f4 as i32
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), expected_elf);
+        assert!(elf.fp_pool.is_empty());
+
+        let mut empty_elf = Vec::new();
+        elf.emit_fin(&mut empty_elf).unwrap();
+        assert_eq!(
+            String::from_utf8(empty_elf).unwrap(),
+            ".section .note.GNU-stack,\"\",@progbits\n"
+        );
+
+        let mut fn_fin = Vec::new();
+        elf.elf_emit_fn_fin("foo", &mut fn_fin).unwrap();
+        assert_eq!(
+            String::from_utf8(fn_fin).unwrap(),
+            ".type foo, @function\n.size foo, .-foo\n"
+        );
+
+        let mut macho = EmitContext::new(TargetKind::Arm64Apple);
+        assert_eq!(macho.stash_bits(f4, 4), 0);
+        assert_eq!(macho.stash_bits(f8, 8), 1);
+        assert_eq!(macho.stash_bits(mask16, 16), 2);
+        let mut macho_out = Vec::new();
+        macho.emit_fin(&mut macho_out).unwrap();
+        let expected_macho = format!(
+            "/* floating point constants */\n\
+             .section __TEXT,__literal16,16byte_literals\n\
+             .p2align 4\n\
+             Lfp2:\n\
+             \t.quad {}\n\
+             \t.quad 0\n\n\
+             .section __TEXT,__literal8,8byte_literals\n\
+             .p2align 3\n\
+             Lfp1:\n\
+             \t.quad {} /* 2.500000 */\n\n\
+             .section __TEXT,__literal4,4byte_literals\n\
+             .p2align 2\n\
+             Lfp0:\n\
+             \t.int {} /* 1.500000 */\n\n",
+            mask16 as i64, f8 as i64, f4 as i32
+        );
+        assert_eq!(String::from_utf8(macho_out).unwrap(), expected_macho);
+
+        let mut pe = EmitContext::new(TargetKind::Amd64Win);
+        assert_eq!(pe.stash_bits(f8, 8), 0);
+        let mut pe_out = Vec::new();
+        pe.emit_fin(&mut pe_out).unwrap();
+        let expected_pe = format!(
+            "/* floating point constants */\n\
+             .section .rodata\n\
+             .p2align 3\n\
+             Lfp0:\n\
+             \t.quad {} /* 2.500000 */\n\n",
+            f8 as i64
+        );
+        assert_eq!(String::from_utf8(pe_out).unwrap(), expected_pe);
+
+        let mut dbg_out = Vec::new();
+        elf.emit_dbg_file("\"a.c\"", &mut dbg_out).unwrap();
+        assert_eq!(elf.cur_dbg_file, 1);
+        elf.emit_dbg_loc(10, 0, &mut dbg_out).unwrap();
+        elf.emit_dbg_file("\"b.c\"", &mut dbg_out).unwrap();
+        assert_eq!(elf.cur_dbg_file, 2);
+        elf.emit_dbg_loc(20, 4, &mut dbg_out).unwrap();
+        elf.emit_dbg_file("\"a.c\"", &mut dbg_out).unwrap();
+        assert_eq!(elf.cur_dbg_file, 1);
+        elf.emit_dbg_loc(12, 0, &mut dbg_out).unwrap();
+        assert_eq!(
+            String::from_utf8(dbg_out).unwrap(),
+            ".file 1 \"a.c\"\n\t.loc 1 10\n.file 2 \"b.c\"\n\t.loc 2 20 4\n\t.loc 1 12\n"
+        );
+
+        let mut fn_lnk_out = Vec::new();
+        elf.emit_fn_lnk(
+            "main",
+            &Lnk {
+                export: true,
+                align: Some(Align::ALIGN16),
+                ..Lnk::default()
+            },
+            &mut fn_lnk_out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(fn_lnk_out).unwrap(),
+            ".text\n.balign 16\n.globl main\nmain:\n"
+        );
+    }
+
+    #[test]
+    fn emit_ctx_emit_dat_all_modes_and_rejects_common_nonzero_with_zero_bytes() {
+        let mut elf = EmitContext::new(TargetKind::Amd64Sysv);
+
+        let mut bss_out = Vec::new();
+        elf.emit_dat(
+            &DataDef {
+                name: "buf".into(),
+                lnk: Lnk {
+                    export: true,
+                    align: Some(Align::ALIGN8),
+                    ..Lnk::default()
+                },
+                items: vec![DataItem::Zero(12), DataItem::Zero(4)],
+            },
+            &mut bss_out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(bss_out).unwrap(),
+            ".bss\n.balign 8\n.globl buf\nbuf:\n\t.fill 16,1,0\n"
+        );
+
+        let mut comm_out = Vec::new();
+        elf.emit_dat(
+            &DataDef {
+                name: "shared".into(),
+                lnk: Lnk {
+                    common: true,
+                    align: Some(Align::ALIGN16),
+                    ..Lnk::default()
+                },
+                items: vec![DataItem::Zero(32)],
+            },
+            &mut comm_out,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(comm_out).unwrap(), ".comm shared,32,16\n");
+
+        let mut bad_comm_out = Vec::new();
+        let err = elf
+            .emit_dat(
+                &DataDef {
+                    name: "bad_common".into(),
+                    lnk: Lnk {
+                        common: true,
+                        align: Some(Align::ALIGN8),
+                        ..Lnk::default()
+                    },
+                    items: vec![
+                        DataItem::Zero(4),
+                        DataItem::Int {
+                            width: DataWidth::Word,
+                            val: 7,
+                        },
+                    ],
+                },
+                &mut bad_comm_out,
+            )
+            .unwrap_err();
+        assert_eq!(bad_comm_out, Vec::<u8>::new());
+        assert_eq!(
+            err.to_string(),
+            "invalid IR input in 'emit_dat': invalid common data definition 'bad_common'"
+        );
+        assert!(matches!(err, CompileError::InvalidInput { .. }));
+
+        let mut apple = EmitContext::new(TargetKind::Amd64Apple);
+        let mut apple_data = Vec::new();
+        apple
+            .emit_dat(
+                &DataDef {
+                    name: "\"quoted.sym\"".into(),
+                    lnk: Lnk {
+                        export: true,
+                        align: Some(Align::ALIGN4),
+                        sec: Some("\".rodata\"".into()),
+                        sec_flags: Some("\"a\"".into()),
+                        ..Lnk::default()
+                    },
+                    items: vec![
+                        DataItem::Zero(2),
+                        DataItem::Str("\"hi\\0\"".into()),
+                        DataItem::Int {
+                            width: DataWidth::Byte,
+                            val: -1,
+                        },
+                        DataItem::SymRef {
+                            width: DataWidth::Long,
+                            name: "target_sym".into(),
+                            offset: 8,
+                        },
+                        DataItem::SymRef {
+                            width: DataWidth::Long,
+                            name: "\"raw.sym\"".into(),
+                            offset: -4,
+                        },
+                        DataItem::Zero(3),
+                    ],
+                },
+                &mut apple_data,
+            )
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(apple_data).unwrap(),
+            ".section \".rodata\",\"a\"\n\
+             .balign 4\n\
+             .globl \"quoted.sym\"\n\
+             \"quoted.sym\":\n\
+             \t.fill 2,1,0\n\
+             \t.ascii \"hi\\0\"\n\
+             \t.byte 255\n\
+             \t.quad _target_sym+8\n\
+             \t.quad \"raw.sym\"-4\n\
+             \t.fill 3,1,0\n"
+        );
+
+        let mut apple_tls = Vec::new();
+        apple
+            .emit_dat(
+                &DataDef {
+                    name: "tls_var".into(),
+                    lnk: Lnk {
+                        export: true,
+                        thread: true,
+                        align: Some(Align::ALIGN8),
+                        ..Lnk::default()
+                    },
+                    items: vec![DataItem::Int {
+                        width: DataWidth::Long,
+                        val: 42,
+                    }],
+                },
+                &mut apple_tls,
+            )
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(apple_tls).unwrap(),
+            ".section __DATA,__thread_vars,thread_local_variables\n\
+             _tls_var:\n\
+             \t.quad __tlv_bootstrap\n\
+             \t.quad 0\n\
+             \t.quad _tls_var$tlv$init\n\n\
+             .section __DATA,__thread_data,thread_local_regular\n\
+             .balign 8\n\
+             .globl _tls_var\n\
+             _tls_var$tlv$init:\n\
+             \t.quad 42\n"
+        );
+    }
+
+    #[test]
+    fn debug_flags_parse_and_print_fn_renders_qbe_ir() {
+        let all = DebugFlags::parse("pMnCgKaIlSr");
+        assert_eq!(all, DebugFlags::ALL);
+        assert!(all.any());
+        [
+            DebugFlags::P,
+            DebugFlags::M,
+            DebugFlags::N,
+            DebugFlags::C,
+            DebugFlags::G,
+            DebugFlags::K,
+            DebugFlags::A,
+            DebugFlags::I,
+            DebugFlags::L,
+            DebugFlags::S,
+            DebugFlags::R,
+        ]
+        .into_iter()
+        .for_each(|flag| assert!(all.contains(flag)));
+
+        assert!(!DebugFlags::parse("").any());
+        assert!(!DebugFlags::parse("123!").any());
+        assert!(DebugFlags::parse("L").any());
+        assert_eq!(DebugFlags::parse("l"), DebugFlags::L);
+
+        let mut sink_buf = Vec::new();
+        let sink = DebugSink {
+            flags: DebugFlags::I,
+            out: &mut sink_buf,
+        };
+        assert!(sink.is_enabled(DebugFlags::I));
+        assert!(!sink.is_enabled(DebugFlags::P));
+
+        let mut interner = StringInterner::new();
+        let ext_sym = Sym {
+            kind: SymKind::Ext,
+            id: interner.intern("puts"),
+        };
+
+        let mut func = Fn::new("add_demo", Lnk::default());
+        let t_a = func.new_tmp(Some("a"), Cls::Kw);
+        let t_b = func.new_tmp(Some("b"), Cls::Kd);
+        let t_p = func.new_tmp(Some("p"), Cls::Kw);
+
+        let c_int = func.new_con(Con::Bits {
+            bits: 1.5_f64.to_bits(),
+            flt: FloatKind::Int,
+        });
+        let c_dbl = func.new_con(Con::double(1.5));
+        let c_sym = func.new_con(Con::addr(ext_sym, 4));
+
+        let b0 = func.blks.push(Blk::new("start"));
+        let b1 = func.blks.push(Blk::new("join"));
+        func.start = b0;
+        func.rpo = vec![b0, b1];
+        func.blks[b0].rpo_id = Some(0);
+        func.blks[b1].rpo_id = Some(1);
+
+        func.blks[b0].ins.push(Ins::new(
+            Op::Copy,
+            ValCls::Kw,
+            Ref::Tmp(t_a),
+            Ref::Con(c_int),
+            Ref::None,
+        ));
+        func.blks[b0].ins.push(Ins::new(
+            Op::Copy,
+            ValCls::Kd,
+            Ref::Tmp(t_b),
+            Ref::Con(c_dbl),
+            Ref::None,
+        ));
+        func.blks[b0].ins.push(Ins::new(
+            Op::Arg,
+            ValCls::Kl,
+            Ref::None,
+            Ref::Con(c_sym),
+            Ref::None,
+        ));
+        func.blks[b0].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        func.blks[b0].s1 = Some(b1);
+
+        func.blks[b1].phis.push(Phi {
+            to: Ref::Tmp(t_p),
+            cls: ValCls::Kw,
+            args: vec![(b0, Ref::Tmp(t_a))],
+        });
+        func.blks[b1].jmp = Jmp::new(JmpKind::Retw, Ref::Tmp(t_p));
+
+        let mut ir_out = Vec::new();
+        {
+            let ctx = DebugCtx {
+                flags: DebugFlags::P,
+                interner: &interner,
+                out: &mut ir_out,
+            };
+            assert!(ctx.is_enabled(DebugFlags::P));
+            print_fn(&func, ctx.interner, ctx.out).unwrap();
+        }
+
+        let expected_ir = format!(
+            "function $add_demo() {{\n\
+             @start\n\
+             \t%a.1 =w copy {}\n\
+             \t%b.2 =d copy d_1.500000\n\
+             \targl extern $puts+4\n\
+             @join\n\
+             \t%p.3 =w phi @start %a.1\n\
+             \tretw %p.3\n\
+             }}\n",
+            1.5_f64.to_bits() as i64
+        );
+        assert_eq!(String::from_utf8(ir_out).unwrap(), expected_ir);
+
+        let mut ref_out = Vec::new();
+        print_ref(Ref::UNDEF, &func, &interner, &mut ref_out).unwrap();
+        assert_eq!(String::from_utf8(ref_out).unwrap(), "UNDEF");
+
+        let s_con = func.new_con(Con::single(0.5));
+        let thr_sym = Sym {
+            kind: SymKind::ExtThr,
+            id: interner.intern("errno"),
+        };
+        let mid = func.mems.push(Addr {
+            offset: Con::addr(thr_sym, -8),
+            base: Ref::Tmp(TmpId(3)),
+            index: Ref::Tmp(t_a),
+            scale: 4,
+        });
+        let mut refs_out = Vec::new();
+        [
+            Ref::None,
+            Ref::Tmp(TmpId(3)),
+            Ref::Con(s_con),
+            Ref::Slot(-2),
+            Ref::Call(0x001a),
+            Ref::Type(crate::arena::TypId(5)),
+            Ref::Mem(mid),
+            Ref::Int(12),
+        ]
+        .into_iter()
+        .enumerate()
+        .try_for_each(|(i, r)| {
+            if i > 0 {
+                std::io::Write::write_all(&mut refs_out, b" | ")?;
+            }
+            print_ref(r, &func, &interner, &mut refs_out)
+        })
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(refs_out).unwrap(),
+            "R | R3 | s_0.500000 | S-2 | 001a | :t5 | [extern thread $errno-8 + R3 + 4 * %a.1] | 12"
+        );
+    }
+
+    #[test]
+    fn emit_ctx_emit_dat_rejects_zero_overflow_before_writing_bytes() {
+        let mut elf = EmitContext::new(TargetKind::Amd64Sysv);
+
+        let cases = [
+            DataDef {
+                name: "ovf_bss".into(),
+                lnk: Lnk::default(),
+                items: vec![DataItem::Zero(u64::MAX), DataItem::Zero(1)],
+            },
+            DataDef {
+                name: "ovf_comm".into(),
+                lnk: Lnk {
+                    common: true,
+                    ..Lnk::default()
+                },
+                items: vec![DataItem::Zero(u64::MAX), DataItem::Zero(1)],
+            },
+            DataDef {
+                name: "ovf_data".into(),
+                lnk: Lnk::default(),
+                items: vec![
+                    DataItem::Zero(u64::MAX),
+                    DataItem::Zero(1),
+                    DataItem::Int {
+                        width: DataWidth::Byte,
+                        val: 1,
+                    },
+                ],
+            },
+        ];
+
+        cases.iter().for_each(|dat| {
+            let mut out = Vec::new();
+            let err = elf.emit_dat(dat, &mut out).unwrap_err();
+            assert!(out.is_empty());
+            assert!(matches!(err, CompileError::InvalidInput { .. }));
+        });
+    }
+
+    #[test]
+    fn print_fn_skips_tombstoned_phis() {
+        let interner = StringInterner::new();
+        let mut func = Fn::new("phi_tombstone", Lnk::default());
+        let t_live = func.new_tmp(Some("live"), Cls::Kw);
+        let t_dead_args = func.new_tmp(Some("dead"), Cls::Kw);
+        let c1 = func.new_con(Con::int(1));
+
+        let b0 = func.blks.push(Blk::new("entry"));
+        let b1 = func.blks.push(Blk::new("join"));
+        func.start = b0;
+        func.rpo = vec![b0, b1];
+        func.blks[b0].jmp = Jmp::new(JmpKind::Jmp, Ref::None);
+        func.blks[b0].s1 = Some(b1);
+
+        func.blks[b1].phis.push(Phi {
+            to: Ref::None,
+            cls: ValCls::Kw,
+            args: vec![(b0, Ref::Con(c1))],
+        });
+        func.blks[b1].phis.push(Phi {
+            to: Ref::Tmp(t_dead_args),
+            cls: ValCls::Kw,
+            args: Vec::new(),
+        });
+        func.blks[b1].phis.push(Phi {
+            to: Ref::Tmp(t_live),
+            cls: ValCls::Kw,
+            args: vec![(b0, Ref::Con(c1))],
+        });
+        func.blks[b1].jmp = Jmp::new(JmpKind::Retw, Ref::Tmp(t_live));
+
+        let mut out = Vec::new();
+        print_fn(&func, &interner, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "function $phi_tombstone() {\n\
+             @entry\n\
+             @join\n\
+             \t%live.1 =w phi @entry 1\n\
+             \tretw %live.1\n\
+             }\n"
+        );
     }
 }
