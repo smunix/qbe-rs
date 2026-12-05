@@ -1,0 +1,9 @@
+[package]
+name = "qbe-opt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+itertools.workspace = true
+qbe-ir = { path = "../qbe-ir" }

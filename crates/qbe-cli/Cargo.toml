@@ -1,0 +1,20 @@
+[package]
+name = "qbe-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "qbe"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+qbe-driver = { path = "../qbe-driver" }
+
+[dev-dependencies]
+itertools.workspace = true
+qbe-driver = { path = "../qbe-driver" }
+qbe-ir = { path = "../qbe-ir" }
+qbe-parse = { path = "../qbe-parse" }
+tempfile.workspace = true

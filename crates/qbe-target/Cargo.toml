@@ -1,0 +1,13 @@
+[package]
+name = "qbe-target"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+itertools.workspace = true
+qbe-ir = { path = "../qbe-ir" }
+qbe-opt = { path = "../qbe-opt" }
+
+[dev-dependencies]
+tempfile.workspace = true

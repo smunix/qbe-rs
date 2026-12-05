@@ -1,0 +1,10 @@
+[package]
+name = "qbe-parse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chumsky.workspace = true
+itertools.workspace = true
+qbe-ir = { path = "../qbe-ir" }
