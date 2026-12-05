@@ -1,0 +1,13 @@
+# expect-error: any Type
+function w $f(w %c) {
+@start
+	jnz %c, @a, @b
+@a
+	%x =w copy 1
+	jmp @done
+@b
+	%x =d copy d_1.0
+	jmp @done
+@done
+	ret 0
+}

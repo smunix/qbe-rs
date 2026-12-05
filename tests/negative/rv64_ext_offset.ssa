@@ -1,0 +1,6 @@
+# expect-error: rv64 UnsupportedTargetFeature
+export function l $f() {
+@start
+	%p =l add extern $x, 8
+	ret %p
+}

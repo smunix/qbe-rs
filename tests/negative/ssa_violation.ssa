@@ -1,0 +1,7 @@
+# expect-error: any InvalidInput
+function w $f() {
+@start
+	%y =w add %x, 1
+	%x =w copy 2
+	ret %y
+}

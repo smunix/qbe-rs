@@ -1,0 +1,12 @@
+# expect-error: any Type
+function w $f(w %c) {
+@start
+	jnz %c, @a, @b
+@a
+	jmp @join
+@b
+	jmp @join
+@join
+	%x =w phi @a 1
+	ret %x
+}

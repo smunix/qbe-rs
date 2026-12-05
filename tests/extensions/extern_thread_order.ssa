@@ -1,0 +1,34 @@
+export function l $addr_ext_thr() {
+@start
+	%p =l copy extern thread $et_var
+	ret %p
+}
+
+export function l $addr_thr_ext() {
+@start
+	%p =l copy thread extern $et_var
+	ret %p
+}
+
+export function l $addr_ext() {
+@start
+	%p =l copy extern $ext_var
+	ret %p
+}
+
+# >>> driver
+# #include <stdio.h>
+# __thread long et_var = 77;
+# long ext_var = 99;
+# extern long *addr_ext_thr(void);
+# extern long *addr_thr_ext(void);
+# extern long *addr_ext(void);
+# int main(void) {
+# 	printf("%d %ld %ld\n", addr_ext_thr() == addr_thr_ext(), *addr_ext_thr(), *addr_ext());
+# 	return 0;
+# }
+# <<<
+
+# >>> output
+# 1 77 99
+# <<<

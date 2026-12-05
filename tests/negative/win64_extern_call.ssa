@@ -1,0 +1,6 @@
+# expect-error: amd64_win UnsupportedTargetFeature
+export function w $f() {
+@start
+	%r =w call extern $extfn()
+	ret %r
+}

@@ -1,0 +1,25 @@
+type :buf = { b 1073741824 }
+
+export function w $read_first_byte(:buf %b) {
+@start
+	%v =w loadub %b
+	ret %v
+}
+
+export function w $rle_ok() {
+@start
+	ret 42
+}
+
+# >>> driver
+# #include <stdio.h>
+# extern int rle_ok(void);
+# int main(void) {
+# 	printf("%d\n", rle_ok());
+# 	return 0;
+# }
+# <<<
+
+# >>> output
+# 42
+# <<<

@@ -1,0 +1,2 @@
+# expect-error: any Parse UnexpectedToken
+data $bad = { w "hello" }

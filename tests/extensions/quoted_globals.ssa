@@ -1,0 +1,20 @@
+export data $"raw.sym" = align 4 { w 123 }
+
+export function w $"raw.fn"() {
+@start
+	%v =w loadw $"raw.sym"
+	ret %v
+}
+
+# >>> driver
+# #include <stdio.h>
+# extern int raw_fn(void) __asm__("raw.fn");
+# int main(void) {
+# 	printf("%d\n", raw_fn());
+# 	return 0;
+# }
+# <<<
+
+# >>> output
+# 123
+# <<<

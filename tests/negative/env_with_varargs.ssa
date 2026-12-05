@@ -1,0 +1,8 @@
+# expect-error: amd64_sysv InvalidInput
+data $fmt = { b "%d\n", b 0 }
+
+export function w $f(env %e, w %n, ...) {
+@start
+	%r =w call $printf(env %e, l $fmt, ..., w %n)
+	ret %r
+}

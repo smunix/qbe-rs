@@ -1,0 +1,26 @@
+type :fl = { s, l }
+
+export function l $q_fl(l %g0, l %g1, l %g2, l %g3, l %g4, l %g5, l %g6, d %f0, d %f1, d %f2, d %f3, d %f4, d %f5, d %f6, :fl %s) {
+@start
+	%fa =s loads %s
+	%fi =l stosi %fa
+	%bp =l add %s, 8
+	%b =l loadl %bp
+	%res =l add %fi, %b
+	ret %res
+}
+
+# >>> driver
+# #include <stdio.h>
+# typedef struct { float a; long b; } Fl;
+# extern long q_fl(long, long, long, long, long, long, long, double, double, double, double, double, double, double, Fl);
+# int main(void) {
+# 	Fl s = { 26.0f, 100L };
+# 	printf("%ld\n", q_fl(1, 2, 3, 4, 5, 6, 7, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, s));
+# 	return 0;
+# }
+# <<<
+
+# >>> output
+# 126
+# <<<

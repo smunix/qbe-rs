@@ -1,0 +1,2 @@
+# expect-error: any Parse TypeSizeOverflow
+type :huge = { l 9223372036854775807 }

@@ -1,0 +1,23 @@
+type :d1 = { d }
+
+export function d $q_d1(d %f0, d %f1, d %f2, d %f3, d %f4, d %f5, d %f6, :d1 %s) {
+@start
+	%a =d loadd %s
+	%res =d add %f0, %a
+	ret %res
+}
+
+# >>> driver
+# #include <stdio.h>
+# typedef struct { double a; } D1;
+# extern double q_d1(double, double, double, double, double, double, double, D1);
+# int main(void) {
+# 	D1 s = { 42.0 };
+# 	printf("%.1f\n", q_d1(8.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, s));
+# 	return 0;
+# }
+# <<<
+
+# >>> output
+# 50.0
+# <<<

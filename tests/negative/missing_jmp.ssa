@@ -1,0 +1,5 @@
+# expect-error: any Parse MissingJump
+function w $f() {
+@start
+	%x =w add 1, 2
+}
