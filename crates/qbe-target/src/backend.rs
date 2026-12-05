@@ -1,0 +1,203 @@
+//! Target backend trait and static `TargetKind` dispatch scaffold.
+
+use std::io::Write;
+
+use qbe_ir::{
+    CfgInfo, CompileError, DebugCtx, DebugSink, EmitContext, Fn, IndexVec, LoopInfo, Op, Ref,
+    RegInfo, TargetKind, TargetSpec, Typ, TypId, UseInfo,
+};
+
+use crate::arm64::{Arm64Apple, Arm64Elf};
+
+/// Target lowering, instruction selection, and GAS emission contract.
+pub trait TargetBackend: TargetSpec {
+    fn abi0(&self, fn_: &mut Fn, dbg: Option<&mut DebugCtx<'_>>) -> Result<(), CompileError>;
+
+    fn abi1(
+        &self,
+        fn_: &mut Fn,
+        types: &IndexVec<TypId, Typ>,
+        loop_info: Option<&mut LoopInfo>,
+        dbg: Option<&mut DebugCtx<'_>>,
+    ) -> Result<(), CompileError>;
+
+    fn isel(
+        &self,
+        fn_: &mut Fn,
+        use_info: &mut UseInfo,
+        emit_ctx: &mut EmitContext,
+        dbg: Option<&mut DebugSink<'_>>,
+    ) -> Result<(), CompileError>;
+
+    fn emit_fn(
+        &self,
+        fn_: &Fn,
+        cfg: &CfgInfo,
+        emit_ctx: &mut EmitContext,
+        out: &mut dyn Write,
+    ) -> Result<(), CompileError>;
+
+    fn emit_fin(&self, emit_ctx: &mut EmitContext, out: &mut dyn Write)
+    -> Result<(), CompileError>;
+}
+
+/// Static dispatch wrapper over concrete zero-sized target backends.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum Target {
+    Arm64(Arm64Elf),
+    Arm64Apple(Arm64Apple),
+}
+
+impl Target {
+    pub fn from_kind(kind: TargetKind) -> Result<Self, CompileError> {
+        match kind {
+            TargetKind::Arm64 => Ok(Self::Arm64(Arm64Elf)),
+            TargetKind::Arm64Apple => Ok(Self::Arm64Apple(Arm64Apple)),
+            TargetKind::Amd64Sysv
+            | TargetKind::Amd64Apple
+            | TargetKind::Amd64Win
+            | TargetKind::Rv64 => Err(CompileError::UnsupportedTargetFeature {
+                target: kind.name(),
+                feature: "backend not yet implemented".into(),
+            }),
+        }
+    }
+}
+
+impl TargetSpec for Target {
+    fn kind(&self) -> TargetKind {
+        match self {
+            Self::Arm64(t) => t.kind(),
+            Self::Arm64Apple(t) => t.kind(),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Arm64(t) => t.name(),
+            Self::Arm64Apple(t) => t.name(),
+        }
+    }
+
+    fn reg_info(&self) -> RegInfo {
+        match self {
+            Self::Arm64(t) => t.reg_info(),
+            Self::Arm64Apple(t) => t.reg_info(),
+        }
+    }
+
+    fn ret_regs(&self, call_ref: Ref) -> (u64, [u8; 2]) {
+        match self {
+            Self::Arm64(t) => t.ret_regs(call_ref),
+            Self::Arm64Apple(t) => t.ret_regs(call_ref),
+        }
+    }
+
+    fn arg_regs(&self, call_ref: Ref) -> (u64, [u8; 2]) {
+        match self {
+            Self::Arm64(t) => t.arg_regs(call_ref),
+            Self::Arm64Apple(t) => t.arg_regs(call_ref),
+        }
+    }
+
+    fn mem_args(&self, op: Op) -> u8 {
+        match self {
+            Self::Arm64(t) => t.mem_args(op),
+            Self::Arm64Apple(t) => t.mem_args(op),
+        }
+    }
+
+    fn can_sel(&self) -> bool {
+        match self {
+            Self::Arm64(t) => t.can_sel(),
+            Self::Arm64Apple(t) => t.can_sel(),
+        }
+    }
+
+    fn is_apple(&self) -> bool {
+        match self {
+            Self::Arm64(t) => t.is_apple(),
+            Self::Arm64Apple(t) => t.is_apple(),
+        }
+    }
+
+    fn is_windows(&self) -> bool {
+        match self {
+            Self::Arm64(t) => t.is_windows(),
+            Self::Arm64Apple(t) => t.is_windows(),
+        }
+    }
+
+    fn as_loc(&self) -> &'static str {
+        match self {
+            Self::Arm64(t) => t.as_loc(),
+            Self::Arm64Apple(t) => t.as_loc(),
+        }
+    }
+
+    fn as_sym(&self) -> &'static str {
+        match self {
+            Self::Arm64(t) => t.as_sym(),
+            Self::Arm64Apple(t) => t.as_sym(),
+        }
+    }
+}
+
+impl TargetBackend for Target {
+    fn abi0(&self, fn_: &mut Fn, dbg: Option<&mut DebugCtx<'_>>) -> Result<(), CompileError> {
+        match self {
+            Self::Arm64(t) => t.abi0(fn_, dbg),
+            Self::Arm64Apple(t) => t.abi0(fn_, dbg),
+        }
+    }
+
+    fn abi1(
+        &self,
+        fn_: &mut Fn,
+        types: &IndexVec<TypId, Typ>,
+        loop_info: Option<&mut LoopInfo>,
+        dbg: Option<&mut DebugCtx<'_>>,
+    ) -> Result<(), CompileError> {
+        match self {
+            Self::Arm64(t) => t.abi1(fn_, types, loop_info, dbg),
+            Self::Arm64Apple(t) => t.abi1(fn_, types, loop_info, dbg),
+        }
+    }
+
+    fn isel(
+        &self,
+        fn_: &mut Fn,
+        use_info: &mut UseInfo,
+        emit_ctx: &mut EmitContext,
+        dbg: Option<&mut DebugSink<'_>>,
+    ) -> Result<(), CompileError> {
+        match self {
+            Self::Arm64(t) => t.isel(fn_, use_info, emit_ctx, dbg),
+            Self::Arm64Apple(t) => t.isel(fn_, use_info, emit_ctx, dbg),
+        }
+    }
+
+    fn emit_fn(
+        &self,
+        fn_: &Fn,
+        cfg: &CfgInfo,
+        emit_ctx: &mut EmitContext,
+        out: &mut dyn Write,
+    ) -> Result<(), CompileError> {
+        match self {
+            Self::Arm64(t) => t.emit_fn(fn_, cfg, emit_ctx, out),
+            Self::Arm64Apple(t) => t.emit_fn(fn_, cfg, emit_ctx, out),
+        }
+    }
+
+    fn emit_fin(
+        &self,
+        emit_ctx: &mut EmitContext,
+        out: &mut dyn Write,
+    ) -> Result<(), CompileError> {
+        match self {
+            Self::Arm64(t) => t.emit_fin(emit_ctx, out),
+            Self::Arm64Apple(t) => t.emit_fin(emit_ctx, out),
+        }
+    }
+}
