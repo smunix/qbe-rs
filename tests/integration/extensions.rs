@@ -3,12 +3,178 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use itertools::Itertools;
 use qbe_driver::{CompileOptions, TargetKind, compile_source};
 use tempfile::tempdir;
+
+const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const ET_REL: u16 = 1;
+const EM_X86_64: u16 = 0x003e;
+const EM_AARCH64: u16 = 0x00b7;
+const EM_RISCV: u16 = 0x00f3;
+
+const MH_MAGIC_64: u32 = 0xfeed_facf;
+const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+const MH_OBJECT: u32 = 1;
+
+const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum ExpectedObjFormat {
+    Elf64 { e_machine: u16 },
+    MachO64 { cpu_type: u32 },
+    PeCoffAmd64,
+}
+
+fn clang_bin() -> String {
+    std::env::var("QBE_CLANG").unwrap_or_else(|_| "clang".to_string())
+}
+
+fn target_clang_spec(target: TargetKind) -> (&'static str, ExpectedObjFormat) {
+    match target {
+        TargetKind::Amd64Sysv => (
+            "x86_64-unknown-linux-gnu",
+            ExpectedObjFormat::Elf64 {
+                e_machine: EM_X86_64,
+            },
+        ),
+        TargetKind::Amd64Apple => (
+            "x86_64-apple-darwin",
+            ExpectedObjFormat::MachO64 {
+                cpu_type: CPU_TYPE_X86_64,
+            },
+        ),
+        TargetKind::Amd64Win => ("x86_64-pc-windows-gnu", ExpectedObjFormat::PeCoffAmd64),
+        TargetKind::Arm64 => (
+            "aarch64-unknown-linux-gnu",
+            ExpectedObjFormat::Elf64 {
+                e_machine: EM_AARCH64,
+            },
+        ),
+        TargetKind::Arm64Apple => (
+            "aarch64-apple-darwin",
+            ExpectedObjFormat::MachO64 {
+                cpu_type: CPU_TYPE_ARM64,
+            },
+        ),
+        TargetKind::Rv64 => (
+            "riscv64-unknown-linux-gnu",
+            ExpectedObjFormat::Elf64 {
+                e_machine: EM_RISCV,
+            },
+        ),
+    }
+}
+
+fn verify_object_header(label: &str, bytes: &[u8], format: ExpectedObjFormat) {
+    match format {
+        ExpectedObjFormat::Elf64 { e_machine } => {
+            assert!(
+                bytes.len() >= 64,
+                "{label}: ELF64 object too small ({} bytes < 64)",
+                bytes.len()
+            );
+            assert_eq!(bytes[0..4], ELF_MAGIC, "{label}: invalid ELF magic");
+            assert_eq!(bytes[4], ELFCLASS64, "{label}: expected ELFCLASS64");
+            assert_eq!(bytes[5], ELFDATA2LSB, "{label}: expected ELFDATA2LSB");
+            let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
+            assert_eq!(e_type, ET_REL, "{label}: expected ET_REL object");
+            let actual_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+            assert_eq!(
+                actual_machine, e_machine,
+                "{label}: unexpected ELF e_machine"
+            );
+            let e_shnum = u16::from_le_bytes([bytes[60], bytes[61]]);
+            assert!(e_shnum > 0, "{label}: ELF64 object has 0 sections");
+        }
+        ExpectedObjFormat::MachO64 { cpu_type } => {
+            assert!(
+                bytes.len() >= 32,
+                "{label}: Mach-O object too small ({} bytes < 32)",
+                bytes.len()
+            );
+            let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            assert_eq!(magic, MH_MAGIC_64, "{label}: invalid Mach-O 64 magic");
+            let actual_cpu = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            assert_eq!(actual_cpu, cpu_type, "{label}: unexpected Mach-O cputype");
+            let filetype = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+            assert_eq!(filetype, MH_OBJECT, "{label}: expected MH_OBJECT");
+            let ncmds = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            assert!(ncmds > 0, "{label}: Mach-O object has 0 load commands");
+        }
+        ExpectedObjFormat::PeCoffAmd64 => {
+            assert!(
+                bytes.len() >= 20,
+                "{label}: PE/COFF object too small ({} bytes < 20)",
+                bytes.len()
+            );
+            let machine = u16::from_le_bytes([bytes[0], bytes[1]]);
+            assert_eq!(
+                machine, IMAGE_FILE_MACHINE_AMD64,
+                "{label}: unexpected PE/COFF machine"
+            );
+            let num_sections = u16::from_le_bytes([bytes[2], bytes[3]]);
+            assert!(num_sections > 0, "{label}: PE/COFF object has 0 sections");
+            let opt_hdr_size = u16::from_le_bytes([bytes[16], bytes[17]]);
+            assert_eq!(
+                opt_hdr_size, 0,
+                "{label}: expected PE/COFF SizeOfOptionalHeader 0"
+            );
+        }
+    }
+}
+
+fn assemble_for_target(work_dir: &Path, clang: &str, name: &str, target: TargetKind, asm: &str) {
+    let (triple, format) = target_clang_spec(target);
+    let stem = name.strip_suffix(".ssa").unwrap_or(name);
+    let label = format!("{name} ({target})");
+    let s_path = work_dir.join(format!("{stem}_{}.s", target.name()));
+    let o_path = work_dir.join(format!("{stem}_{}.o", target.name()));
+
+    fs::write(&s_path, asm).unwrap_or_else(|err| {
+        panic!(
+            "{label}: failed to write assembly {}: {err}",
+            s_path.display()
+        )
+    });
+
+    let output = Command::new(clang)
+        .args(["-target", triple, "-c", "-x", "assembler"])
+        .arg(&s_path)
+        .arg("-o")
+        .arg(&o_path)
+        .output()
+        .unwrap_or_else(|err| panic!("{label}: failed to spawn '{clang}': {err}"));
+
+    let stdout = String::from_utf8(output.stdout)
+        .unwrap_or_else(|err| panic!("{label}: clang stdout not UTF-8: {err}"));
+    let stderr = String::from_utf8(output.stderr)
+        .unwrap_or_else(|err| panic!("{label}: clang stderr not UTF-8: {err}"));
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{label}: clang ({triple}) failed:\nstderr:\n{stderr}\nstdout:\n{stdout}"
+    );
+    assert_eq!(
+        stderr, "",
+        "{label}: unexpected clang stderr on {triple}:\n{stderr}"
+    );
+    assert_eq!(
+        stdout, "",
+        "{label}: unexpected clang stdout on {triple}:\n{stdout}"
+    );
+
+    let obj_bytes = fs::read(&o_path)
+        .unwrap_or_else(|err| panic!("{label}: failed to read object {}: {err}", o_path.display()));
+    verify_object_header(&label, &obj_bytes, format);
+}
 
 fn extensions_dir() -> PathBuf {
     common::workspace_root().join("tests").join("extensions")
@@ -63,6 +229,11 @@ fn compile_and_run_extension_on_host(name: &str) -> String {
     let run_out = Command::new(&exe_path)
         .output()
         .expect("execute compiled extension binary");
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "{name}: extension driver must exit 0"
+    );
     let actual_stdout =
         String::from_utf8(run_out.stdout).expect("extension binary stdout must be UTF-8");
     assert_eq!(
@@ -114,15 +285,26 @@ fn ext_dbg_file_loc_emits_dwarf_directives_and_runs() {
     let src = read_extension("dbg_file_loc.ssa");
     let asm = compile_to_asm("dbg_file_loc.ssa", &src, TargetKind::Arm64);
 
-    let dwarf_lines = asm
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with(".file ") || line.starts_with(".loc "))
-        .collect_vec();
-    assert_eq!(
-        dwarf_lines,
-        vec![".file 1 \"dbg_file_loc.c\"", ".loc 1 10 4", ".loc 1 11"]
+    let expected_asm = concat!(
+        ".file 1 \"dbg_file_loc.c\"\n",
+        ".text\n",
+        ".balign 16\n",
+        ".globl dbg_add\n",
+        "dbg_add:\n",
+        "\thint\t#34\n",
+        "\tstp\tx29, x30, [sp, -16]!\n",
+        "\tmov\tx29, sp\n",
+        "\t.loc 1 10 4\n",
+        "\tadd\tw0, w0, w1\n",
+        "\t.loc 1 11\n",
+        "\tldp\tx29, x30, [sp], 16\n",
+        "\tret\n",
+        ".type dbg_add, @function\n",
+        ".size dbg_add, .-dbg_add\n",
+        "/* end function dbg_add */\n\n",
+        ".section .note.GNU-stack,\"\",@progbits\n",
     );
+    assert_eq!(asm, expected_asm);
 
     assert_eq!(
         compile_and_run_extension_on_host("dbg_file_loc.ssa"),
@@ -134,26 +316,81 @@ fn ext_dbg_file_loc_emits_dwarf_directives_and_runs() {
 fn ext_common_data_emits_comm_and_runs() {
     let src = read_extension("common_data.ssa");
     let asm_arm64 = compile_to_asm("common_data.ssa", &src, TargetKind::Arm64);
-    let comm_arm64 = asm_arm64
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with(".comm "))
-        .collect_vec();
-    assert_eq!(comm_arm64, vec![".comm comm_buf,16,8"]);
-    let empty_fill_arm64 = asm_arm64
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with(".fill "))
-        .collect_vec();
-    assert_eq!(empty_fill_arm64, vec![".fill 0,1,0"]);
+    let expected_arm64 = concat!(
+        ".comm comm_buf,16,8\n",
+        "/* end data */\n\n",
+        ".bss\n",
+        ".balign 8\n",
+        "empty_dat:\n",
+        "\t.fill 0,1,0\n",
+        "/* end data */\n\n",
+        ".text\n",
+        ".balign 16\n",
+        ".globl comm_ptr\n",
+        "comm_ptr:\n",
+        "\thint\t#34\n",
+        "\tstp\tx29, x30, [sp, -16]!\n",
+        "\tmov\tx29, sp\n",
+        "\tadrp\tx0, comm_buf\n",
+        "\tadd\tx0, x0, #:lo12:comm_buf\n",
+        "\tldp\tx29, x30, [sp], 16\n",
+        "\tret\n",
+        ".type comm_ptr, @function\n",
+        ".size comm_ptr, .-comm_ptr\n",
+        "/* end function comm_ptr */\n\n",
+        ".text\n",
+        ".balign 16\n",
+        ".globl empty_ptr\n",
+        "empty_ptr:\n",
+        "\thint\t#34\n",
+        "\tstp\tx29, x30, [sp, -16]!\n",
+        "\tmov\tx29, sp\n",
+        "\tadrp\tx0, empty_dat\n",
+        "\tadd\tx0, x0, #:lo12:empty_dat\n",
+        "\tldp\tx29, x30, [sp], 16\n",
+        "\tret\n",
+        ".type empty_ptr, @function\n",
+        ".size empty_ptr, .-empty_ptr\n",
+        "/* end function empty_ptr */\n\n",
+        ".section .note.GNU-stack,\"\",@progbits\n",
+    );
+    assert_eq!(asm_arm64, expected_arm64);
 
     let asm_apple = compile_to_asm("common_data.ssa", &src, TargetKind::Arm64Apple);
-    let comm_apple = asm_apple
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with(".comm "))
-        .collect_vec();
-    assert_eq!(comm_apple, vec![".comm _comm_buf,16,8"]);
+    let expected_apple = concat!(
+        ".comm _comm_buf,16,8\n",
+        "/* end data */\n\n",
+        ".bss\n",
+        ".balign 8\n",
+        "_empty_dat:\n",
+        "\t.fill 0,1,0\n",
+        "/* end data */\n\n",
+        ".text\n",
+        ".balign 4\n",
+        ".globl _comm_ptr\n",
+        "_comm_ptr:\n",
+        "\thint\t#34\n",
+        "\tstp\tx29, x30, [sp, -16]!\n",
+        "\tmov\tx29, sp\n",
+        "\tadrp\tx0, _comm_buf@page\n",
+        "\tadd\tx0, x0, _comm_buf@pageoff\n",
+        "\tldp\tx29, x30, [sp], 16\n",
+        "\tret\n",
+        "/* end function comm_ptr */\n\n",
+        ".text\n",
+        ".balign 4\n",
+        ".globl _empty_ptr\n",
+        "_empty_ptr:\n",
+        "\thint\t#34\n",
+        "\tstp\tx29, x30, [sp, -16]!\n",
+        "\tmov\tx29, sp\n",
+        "\tadrp\tx0, _empty_dat@page\n",
+        "\tadd\tx0, x0, _empty_dat@pageoff\n",
+        "\tldp\tx29, x30, [sp], 16\n",
+        "\tret\n",
+        "/* end function empty_ptr */\n\n",
+    );
+    assert_eq!(asm_apple, expected_apple);
 
     assert_eq!(compile_and_run_extension_on_host("common_data.ssa"), "0\n");
 }
@@ -161,10 +398,13 @@ fn ext_common_data_emits_comm_and_runs() {
 #[test]
 fn ext_alloc1_alloc2_compiles_all_targets_and_runs_on_host() {
     let src = read_extension("alloc1_alloc2.ssa");
+    let clang = clang_bin();
+    let work = tempdir().expect("create tempdir for alloc1_alloc2 assembly");
     let compiled_targets = TargetKind::ALL
         .into_iter()
         .map(|target| {
             let asm = compile_to_asm("alloc1_alloc2.ssa", &src, target);
+            assemble_for_target(work.path(), &clang, "alloc1_alloc2.ssa", target, &asm);
             let globls = asm
                 .lines()
                 .map(str::trim)
@@ -494,7 +734,7 @@ fn ext_large_rle_type_compiles_all_targets_within_rss_budget_and_runs() {
         before
     };
 
-    let compiled_globals = TargetKind::ALL
+    let compiled_targets = TargetKind::ALL
         .into_iter()
         .map(|target| {
             let asm = compile_to_asm("large_rle_type.ssa", &src, target);
@@ -507,6 +747,7 @@ fn ext_large_rle_type_compiles_all_targets_within_rss_budget_and_runs() {
                 .collect_vec();
             (
                 target,
+                asm,
                 globls,
                 vec![
                     format!(".globl {prefix}read_first_byte"),
@@ -522,8 +763,12 @@ fn ext_large_rle_type_compiles_all_targets_within_rss_budget_and_runs() {
         let hwm_after_kib = peak_rss_kib().expect("Linux must report process VmHWM");
         let hwm_delta_kib = hwm_after_kib.saturating_sub(hwm_before_kib);
         assert!(
+            hwm_after_kib < max_budget_kib,
+            "RLE type exceeded total process VmHWM budget: {hwm_after_kib} KiB >= {max_budget_kib} KiB (before={hwm_before_kib})"
+        );
+        assert!(
             hwm_delta_kib < max_budget_kib,
-            "RLE type exceeded peak RSS budget: delta {hwm_delta_kib} KiB >= {max_budget_kib} KiB (before={hwm_before_kib}, after={hwm_after_kib})"
+            "RLE type exceeded peak RSS delta budget: delta {hwm_delta_kib} KiB >= {max_budget_kib} KiB (before={hwm_before_kib}, after={hwm_after_kib})"
         );
     }
     #[cfg(not(target_os = "linux"))]
@@ -539,10 +784,13 @@ fn ext_large_rle_type_compiles_all_targets_within_rss_budget_and_runs() {
         });
     }
 
-    compiled_globals
+    let clang = clang_bin();
+    let work = tempdir().expect("create tempdir for large_rle_type assembly");
+    compiled_targets
         .into_iter()
-        .for_each(|(target, actual, expected)| {
+        .for_each(|(target, asm, actual, expected)| {
             assert_eq!(actual, expected, "unexpected globals on {target}");
+            assemble_for_target(work.path(), &clang, "large_rle_type.ssa", target, &asm);
         });
 
     assert_eq!(

@@ -124,7 +124,7 @@
                 ]
                 ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.gcc ];
                 QBE_CLANG = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
-                cargoTestExtraArgs = "-- --skip cross_amd64_ --skip cross_rv64_ --skip cross_arm64_ --skip bench_";
+                cargoTestExtraArgs = "-- --skip cross_amd64_ --skip cross_rv64_ --skip cross_arm64_ --skip drop_in_upstream_ --skip bench_arm64_asm_instruction_count_parity";
               }
             );
 

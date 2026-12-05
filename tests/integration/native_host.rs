@@ -263,14 +263,23 @@ fn harness_planted_failure_must_fail() {
     );
 }
 
+fn resolve_upstream_qbe_dir() -> PathBuf {
+    std::env::var("QBE_UPSTREAM_DIR")
+        .ok()
+        .map(|val| val.trim().to_string())
+        .filter(|val| !val.is_empty())
+        .map_or_else(|| PathBuf::from(UPSTREAM_QBE_DIR), PathBuf::from)
+}
+
 #[test]
 fn drop_in_upstream_tools_test_sh_smoke() {
-    let upstream_dir = PathBuf::from(UPSTREAM_QBE_DIR);
+    let upstream_dir = resolve_upstream_qbe_dir();
     let script_path = upstream_dir.join("tools").join("test.sh");
-    if !script_path.is_file() {
-        // Hermetic Nix builds do not expose external host paths outside the repository.
-        return;
-    }
+    assert!(
+        script_path.is_file(),
+        "upstream test runner not found at {} (set QBE_UPSTREAM_DIR or skip drop_in_upstream_ explicitly)",
+        script_path.display()
+    );
 
     let guard = UpstreamTmpCleanupGuard::new();
 

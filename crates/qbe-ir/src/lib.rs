@@ -2183,7 +2183,13 @@ mod ir_model_and_emit_ctx {
             let mut out = Vec::new();
             let err = elf.emit_dat(dat, &mut out).unwrap_err();
             assert!(out.is_empty());
-            assert!(matches!(err, CompileError::InvalidInput { .. }));
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "invalid IR input in 'emit_dat': zero-fill byte count overflow in data definition '{}'",
+                    dat.name
+                )
+            );
         });
     }
 

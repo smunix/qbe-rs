@@ -71,6 +71,8 @@ pub fn check_run_outcome(
         } else {
             Err(format!("expected exit status 0, got {exit_code:?}"))
         }
+    } else if exit_code.is_none() {
+        Err("process terminated by signal".to_string())
     } else {
         let normalized = actual_stdout.replace('\r', "");
         if normalized == expected_stdout {

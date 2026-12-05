@@ -312,6 +312,10 @@ fn verify_tools_test_sh_oracle_semantics() {
         Ok(())
     );
     assert_eq!(
+        common::check_run_outcome(&puts10_output, None, &puts10_output),
+        Err("process terminated by signal".to_string())
+    );
+    assert_eq!(
         common::check_run_outcome(&puts10_output, Some(0), "0\n1\n"),
         Err(format!(
             "stdout mismatch:\nexpected:\n{puts10_output}\nactual:\n0\n1\n"

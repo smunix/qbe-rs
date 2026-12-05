@@ -119,8 +119,64 @@ fn negative_corpus_library_and_cli_reject_all_fixtures() {
 
     assert_eq!(files.len(), 23);
 
+    let expected_invalid_input: BTreeMap<&str, (&str, &str)> = BTreeMap::from([
+        (
+            "alloc_too_large.ssa",
+            ("f", "invalid alloc size 17179869184"),
+        ),
+        (
+            "common_nonzero.ssa",
+            ("emit_dat", "invalid common data definition 'bad_comm'"),
+        ),
+        (
+            "env_with_varargs.ssa",
+            (
+                "amd64_sysv",
+                "sysv abi does not support variadic env functions",
+            ),
+        ),
+        (
+            "ssa_violation.ssa",
+            ("f", "ssa temporary %x is used undefined in @start"),
+        ),
+    ]);
+
+    let expected_unsupported_target: BTreeMap<&str, (&str, &str)> = BTreeMap::from([
+        (
+            "arm64_ext_thread.ssa",
+            ("arm64", "extern thread unavailable on arm64"),
+        ),
+        (
+            "rv64_ext_offset.ssa",
+            ("rv64", "extern with offset is not supported"),
+        ),
+        (
+            "rv64_ext_thread.ssa",
+            ("rv64", "extern thread unavailable on rv64"),
+        ),
+        (
+            "win64_extern_addr.ssa",
+            ("amd64_win", "extern/thread unsupported on amd64_win"),
+        ),
+        (
+            "win64_extern_call.ssa",
+            ("amd64_win", "extern/thread unsupported on amd64_win"),
+        ),
+        (
+            "win64_thread.ssa",
+            ("amd64_win", "extern/thread unsupported on amd64_win"),
+        ),
+    ]);
+
+    struct NegativeFixtureResult {
+        name: String,
+        variant: ExpectedVariant,
+        invalid_input: Option<(String, String)>,
+        unsupported_target: Option<(String, String)>,
+    }
+
     let host = TargetKind::default_for_host();
-    let observed_variants: BTreeMap<String, ExpectedVariant> = files
+    let results: Vec<NegativeFixtureResult> = files
         .iter()
         .map(|name| {
             let path = dir.join(name);
@@ -156,11 +212,38 @@ fn negative_corpus_library_and_cli_reject_all_fixtures() {
                         actual_variant, spec.variant,
                         "{name}: CompileError variant mismatch on {target} (error: {err})"
                     );
-                    if let CompileError::UnsupportedTargetFeature {
-                        target: err_tgt, ..
-                    } = &err
-                    {
-                        assert_eq!(*err_tgt, target.name(), "{name}: mismatched target field");
+                    match &err {
+                        CompileError::InvalidInput { context, message } => {
+                            let expected = expected_invalid_input
+                                .get(name.as_str())
+                                .unwrap_or_else(|| {
+                                    panic!("{name}: missing expected InvalidInput diagnostic entry")
+                                });
+                            assert_eq!(
+                                (context.as_str(), message.as_str()),
+                                *expected,
+                                "{name}: InvalidInput diagnostic mismatch on {target}"
+                            );
+                        }
+                        CompileError::UnsupportedTargetFeature {
+                            target: err_tgt,
+                            feature,
+                        } => {
+                            assert_eq!(*err_tgt, target.name(), "{name}: mismatched target field");
+                            let expected = expected_unsupported_target
+                                .get(name.as_str())
+                                .unwrap_or_else(|| {
+                                    panic!(
+                                        "{name}: missing expected UnsupportedTargetFeature entry"
+                                    )
+                                });
+                            assert_eq!(
+                                (*err_tgt, feature.as_str()),
+                                *expected,
+                                "{name}: UnsupportedTargetFeature diagnostic mismatch on {target}"
+                            );
+                        }
+                        _ => {}
                     }
                     (target, err)
                 })
@@ -189,9 +272,59 @@ fn negative_corpus_library_and_cli_reject_all_fixtures() {
                 "{name}: CLI stderr must match library CompileError display verbatim"
             );
 
-            (name.clone(), classify_compile_error(expected_cli_err))
+            let invalid_input = match expected_cli_err {
+                CompileError::InvalidInput { context, message } => {
+                    Some((context.clone(), message.clone()))
+                }
+                _ => None,
+            };
+            let unsupported_target = match expected_cli_err {
+                CompileError::UnsupportedTargetFeature { target, feature } => {
+                    Some(((*target).to_string(), feature.clone()))
+                }
+                _ => None,
+            };
+
+            NegativeFixtureResult {
+                name: name.clone(),
+                variant: classify_compile_error(expected_cli_err),
+                invalid_input,
+                unsupported_target,
+            }
         })
         .collect();
+
+    let observed_variants: BTreeMap<String, ExpectedVariant> = results
+        .iter()
+        .map(|res| (res.name.clone(), res.variant.clone()))
+        .collect();
+    let observed_invalid_input: BTreeMap<String, (String, String)> = results
+        .iter()
+        .filter_map(|res| res.invalid_input.clone().map(|d| (res.name.clone(), d)))
+        .collect();
+    let observed_unsupported_target: BTreeMap<String, (String, String)> = results
+        .iter()
+        .filter_map(|res| {
+            res.unsupported_target
+                .clone()
+                .map(|d| (res.name.clone(), d))
+        })
+        .collect();
+
+    assert_eq!(
+        observed_invalid_input,
+        expected_invalid_input
+            .into_iter()
+            .map(|(k, (c, m))| (k.to_string(), (c.to_string(), m.to_string())))
+            .collect()
+    );
+    assert_eq!(
+        observed_unsupported_target,
+        expected_unsupported_target
+            .into_iter()
+            .map(|(k, (t, f))| (k.to_string(), (t.to_string(), f.to_string())))
+            .collect()
+    );
 
     let expected_variants: BTreeMap<String, ExpectedVariant> = BTreeMap::from([
         (

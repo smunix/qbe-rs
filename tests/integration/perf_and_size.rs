@@ -13,6 +13,7 @@ use tempfile::{TempDir, tempdir};
 
 const UPSTREAM_QBE_DIR: &str = "/home/smunix/Projects/oss/c/qbe";
 const BENCH_RUNS: usize = 3;
+const MIN_SLOW_QBE_ASM_INSNS: usize = 15_000;
 
 // Serialize benchmark tests so latency measurements never contend under default cargo test threads.
 static BENCH_LOCK: Mutex<()> = Mutex::new(());
@@ -130,6 +131,14 @@ fn build_out_of_tree_c_qbe(upstream_dir: &Path) -> Result<RefQbe, String> {
     })
 }
 
+fn resolve_upstream_qbe_dir() -> PathBuf {
+    std::env::var("QBE_UPSTREAM_DIR")
+        .ok()
+        .map(|val| val.trim().to_string())
+        .filter(|val| !val.is_empty())
+        .map_or_else(|| PathBuf::from(UPSTREAM_QBE_DIR), PathBuf::from)
+}
+
 fn resolve_reference_qbe_optional() -> Option<RefQbe> {
     if let Some(trimmed) = std::env::var("QBE_REF_BIN")
         .ok()
@@ -148,9 +157,9 @@ fn resolve_reference_qbe_optional() -> Option<RefQbe> {
         });
     }
 
-    let upstream_dir = Path::new(UPSTREAM_QBE_DIR);
+    let upstream_dir = resolve_upstream_qbe_dir();
     if upstream_dir.is_dir() {
-        let built = build_out_of_tree_c_qbe(upstream_dir)
+        let built = build_out_of_tree_c_qbe(&upstream_dir)
             .unwrap_or_else(|err| panic!("out-of-tree C QBE build failed: {err}"));
         return Some(built);
     }
@@ -160,8 +169,10 @@ fn resolve_reference_qbe_optional() -> Option<RefQbe> {
 
 fn resolve_reference_qbe_required() -> RefQbe {
     resolve_reference_qbe_optional().unwrap_or_else(|| {
+        let upstream_dir = resolve_upstream_qbe_dir();
         panic!(
-            "QBE_REF_BIN unset and {UPSTREAM_QBE_DIR} unavailable — refusing to silently skip asm-size parity"
+            "QBE_REF_BIN unset and {} unavailable — refusing to silently skip asm-size parity",
+            upstream_dir.display()
         )
     })
 }
@@ -278,8 +289,8 @@ fn measure_qbe_rs_slow(
 
     let asm_insns = count_instruction_lines(first_asm);
     assert!(
-        asm_insns > 0,
-        "expected executable instructions in _slow.qbe output for {}",
+        asm_insns >= MIN_SLOW_QBE_ASM_INSNS,
+        "expected >= {MIN_SLOW_QBE_ASM_INSNS} executable instructions in _slow.qbe output for {}, got {asm_insns}",
         target.name()
     );
 
@@ -300,7 +311,11 @@ fn measure_qbe_rs_slow(
 
 fn report_c_qbe_slow_baselines(slow_path: &Path, rs_timings: &[TargetTiming]) {
     let Some(ref_qbe) = resolve_reference_qbe_optional() else {
-        println!("\n[c-qbe baseline] skipped (no QBE_REF_BIN and {UPSTREAM_QBE_DIR} absent)");
+        let upstream_dir = resolve_upstream_qbe_dir();
+        println!(
+            "\n[c-qbe baseline] skipped (no QBE_REF_BIN and {} absent)",
+            upstream_dir.display()
+        );
         return;
     };
 
@@ -329,12 +344,51 @@ fn report_c_qbe_slow_baselines(slow_path: &Path, rs_timings: &[TargetTiming]) {
 
         if let Some((_, failed)) = outcomes.iter().find(|(_, out)| !out.status.success()) {
             let stderr = String::from_utf8_lossy(&failed.stderr);
-            println!(
-                "{target_name:<12} C QBE FAILED (status={:?}): {}",
+            if rs.target == TargetKind::Rv64 {
+                assert_eq!(
+                    failed.status.code(),
+                    None,
+                    "expected C QBE rv64 die() signal abort, got exit status {:?} (stderr: {})",
+                    failed.status.code(),
+                    stderr.trim()
+                );
+                let trimmed = stderr.trim_end_matches('\n');
+                if ref_qbe._tempdir.is_some() {
+                    let expected = format!(
+                        "{}: dying: unimplemented",
+                        resolve_upstream_qbe_dir().join("rv64/emit.c").display()
+                    );
+                    assert_eq!(
+                        trimmed, expected,
+                        "C QBE failed on rv64 with unexpected stderr"
+                    );
+                } else {
+                    let file_path = trimmed.strip_suffix(": dying: unimplemented").unwrap_or_else(
+                        || {
+                            panic!(
+                                "C QBE failed on rv64 with unexpected stderr (status={:?}): {trimmed}",
+                                failed.status.code()
+                            )
+                        },
+                    );
+                    assert!(
+                        !file_path.bytes().any(|b| b == b'\n' || b == b'\r')
+                            && Path::new(file_path).ends_with(Path::new("rv64/emit.c")),
+                        "C QBE rv64 abort originated from unexpected source path: {trimmed}"
+                    );
+                }
+                println!(
+                    "{target_name:<12} C QBE known rv64/emit.c failure (status={:?}): {}",
+                    failed.status.code(),
+                    trimmed
+                );
+                return;
+            }
+            panic!(
+                "C QBE unexpectedly failed on {target_name} (status={:?}): {}",
                 failed.status.code(),
                 stderr.trim()
             );
-            return;
         }
 
         let c_runs = outcomes.iter().map(|(dur, _)| *dur).collect_vec();
