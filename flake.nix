@@ -120,11 +120,11 @@
               // {
                 inherit cargoArtifacts;
                 nativeBuildInputs = [
-                  pkgs.clang
+                  pkgs.llvmPackages.clang-unwrapped
                 ]
                 ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.gcc ];
-                QBE_CLANG = "${pkgs.clang}/bin/clang";
-                cargoTestExtraArgs = "-- --skip cross_ --skip bench_";
+                QBE_CLANG = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
+                cargoTestExtraArgs = "-- --skip cross_amd64_ --skip cross_rv64_ --skip cross_arm64_ --skip bench_";
               }
             );
 
@@ -183,10 +183,11 @@
                 pkgs.typst
                 pkgs.libertinus
                 pkgs.ubuntu-classic
-                pkgs.clang
+                pkgs.llvmPackages.clang-unwrapped
               ]
               ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.gcc ]
               ++ linuxCrossTools;
+              QBE_CLANG = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
               TYPST_FONT_PATHS = typstFontPaths;
             };
           };
