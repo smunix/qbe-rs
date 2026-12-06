@@ -8,7 +8,7 @@
   role: "Principal Systems Engineer",
   date: "December 5, 2026",
   abstract: [
-    `qbe-rs` is a clean-room, pure-Rust re-architecture of Quentin Carbonneaux's QBE optimizing compiler backend (`16,106` lines of C across `37` files), expanded into a modular six-crate Cargo workspace (`41,892` lines of Rust across `60` source files) packaged with hermetic Nix flakes (`oxalica/rust-overlay` and `ipetkov/crane`). This treatise documents the physical memory architecture of its disjoint dense arenas, formal proofs of $O(|A|)$ run-length encoded type layout, single-rounding C99 hexadecimal floating-point parsing, and `LiveInfo` to `RegLiveInfo` linear typestate safety. It dissects the `43`/`38`-pass SSA optimization and register-allocation pipeline, proves the soundness of all `13` production imperative loops across `9` justified sites, deconstructs all six target backends (`arm64`, `arm64_apple`, `amd64_sysv`, `amd64_apple`, `amd64_win`, `rv64`) including upstream ABI bugfixes (`D-C5`, `A-F7`, `A-F9`, Ledger `#10`), and reports live empirical latency, assembly instruction-count parity (`4,502 / 4,498 = 1.0009x`), and peak resident memory (`2,224 KiB` delta on a `1 GiB` RLE aggregate) measured on an idle `aarch64-linux` host.
+    `qbe-rs` is a clean-room, pure-Rust re-architecture of Quentin Carbonneaux's QBE optimizing compiler backend (`16,106` lines of C across `37` files), expanded into a modular six-crate Cargo workspace (`41,898` lines of Rust across `60` crate source files: `24,596` non-test production lines plus `17,302` inline `#[cfg(test)]` unit-test lines) packaged with hermetic Nix flakes (`oxalica/rust-overlay` and `ipetkov/crane`). This treatise documents the physical memory architecture of its disjoint dense arenas, formal proofs of $O(|A|)$ run-length encoded type layout, single-rounding C99 hexadecimal floating-point parsing, and `LiveInfo` to `RegLiveInfo` linear typestate safety. It dissects the `43`/`38`-pass SSA optimization and register-allocation pipeline, proves the soundness of all `13` production imperative loops across `9` justified sites, deconstructs all six target backends (`arm64`, `arm64_apple`, `amd64_sysv`, `amd64_apple`, `amd64_win`, `rv64`) including upstream ABI bugfixes (`D-C5`, `A-F7`, `A-F9`, Ledger `#10`), and reports live empirical latency, assembly instruction-count parity (`4,502 / 4,498 = 1.0009x`), and peak resident memory (`2,224 KiB` delta on a `1 GiB` RLE aggregate) measured on an idle `aarch64-linux` host.
   ],
   doc,
 )
@@ -103,7 +103,7 @@ Porting an optimizing compiler from C99 to safe Rust is fundamentally an exercis
 
 == Six-Crate Acyclic Workspace DAG
 
-To keep compile times incremental and enforce strict architectural boundaries between representation, parsing, target-independent optimization, target lowering, orchestration, and CLI I/O, `qbe-rs` partitions its `41,892` lines of production Rust (`60` files under `crates/*/src/`) into a six-crate directed acyclic graph. No crate may introduce a cycle or call `std::process::exit`; `qbe-cli/src/main.rs` returns `std::process::ExitCode` cleanly.
+To keep compile times incremental and enforce strict architectural boundaries between representation, parsing, target-independent optimization, target lowering, orchestration, and CLI I/O, `qbe-rs` partitions its `41,898` lines of Rust (`60` files under `crates/*/src/`: `24,596` non-test production lines plus `17,302` inline `#[cfg(test)]` unit-test lines) into a six-crate directed acyclic graph. No crate may introduce a cycle or call `std::process::exit`; `qbe-cli/src/main.rs` returns `std::process::ExitCode` cleanly.
 
 #figure(
   kind: image,
@@ -164,7 +164,7 @@ To keep compile times incremental and enforce strict architectural boundaries be
     #flow-arrow(label: "all crates depend on qbe-ir", direction: "down", length: 10pt)
     #align(center)[
       #step-node(
-        "qbe-ir (14 files, 6,205 LOC)",
+        "qbe-ir (14 files, 6,211 LOC)",
         subtitle: "Fn, Arena, Ref, Con, Typ, Align, EmitContext, Error",
         fill: rgb("#f4f4f5"),
         stroke: rgb("#18181b"),
@@ -501,7 +501,7 @@ C QBE's `rega.c` uses a fixed stack buffer `Pmove pm[NReg]` and recursive `pmrec
 
 == The §6 Loop Justification Matrix
 
-Under the workspace functional-style discipline (`rust_functional_style.md`, `DEC-08`), production crates default to `itertools` and iterator combinators rather than imperative loops. Exactly *13 `while` loops* remain across all `41,892` lines of production Rust (`crates/*/src/`), every one corresponding to one of *9 justified algorithmic fixed-point or reverse-cursor sites (`#1`..`#9`)* where iterator combinators would obscure termination or duplicate state:
+Under the workspace functional-style discipline (`rust_functional_style.md`, `DEC-08`), production crates default to `itertools` and iterator combinators rather than imperative loops. Exactly *13 `while` loops* remain across all `24,596` non-test production lines (within `41,898` total LOC across `60` files under `crates/*/src/`), every one corresponding to one of *9 justified algorithmic fixed-point or reverse-cursor sites (`#1`..`#9`)* where iterator combinators would obscure termination or duplicate state:
 
 #diag-table(
   ([Site], [Measured File & Line(s)], [Algorithmic Role & Termination Invariant]),
@@ -534,7 +534,7 @@ Under the workspace functional-style discipline (`rust_functional_style.md`, `DE
 
 = Chapter 5: Static Six-Target Dispatch & Calling Conventions
 
-Upstream C QBE dispatches target hooks through a global `Target T` struct populated with raw C function pointers (`T.abi0`, `T.abi1`, `T.isel`, `T.emitfn`, `T.emitfin`). `qbe-rs` replaces dynamic function pointers with a public `TargetBackend: TargetSpec` trait (`crates/qbe-target/src/backend.rs:15-44`) closed over six zero-sized backends (`Amd64Sysv`, `Amd64Apple`, `Amd64Win`, `Arm64`, `Arm64Apple`, `Rv64`) via the `Target` and `TargetKind` enums (`backend.rs:48-55`, `target_spec.rs:12-19`). LLVM monomorphizes `run_function_pipeline<T: TargetBackend>` directly per concrete backend with zero vtable indirection.
+Upstream C QBE dispatches target hooks through a global `Target T` struct populated with raw C function pointers (`T.abi0`, `T.abi1`, `T.isel`, `T.emitfn`, `T.emitfin`). `qbe-rs` replaces dynamic function pointers with a public `TargetBackend: TargetSpec` trait (`crates/qbe-target/src/backend.rs:15-44`) closed over six zero-sized backend structs (`Amd64Sysv`, `Amd64Apple`, `Amd64Win`, `Arm64Elf`, `Arm64Apple`, `Rv64Elf`) via the `Target` and `TargetKind` enums (`backend.rs:48-55`, `target_spec.rs:12-19`). `CompileSession::compile_unit` (`crates/qbe-driver/src/session.rs:117, 145-176`) dispatches through `run_function_pipeline::<Target>` over the closed `Target` enum via static `match` dispatch (zero vtable indirection), while direct library callers of `run_function_pipeline<T: TargetBackend>` may also monomorphize per concrete ZST.
 
 #figure(
   kind: image,
@@ -684,17 +684,17 @@ Upstream's `/home/smunix/Projects/oss/c/qbe/tools/test.sh` embeds subtle extract
 
 == Six-Target Differential Verification Summary
 
-Every upstream fixture (`77` upstream QBE fixtures, plus `LICENSE`, `78` files total in `tests/fixtures/qbe/`, yielding `59`/`58`/`56` active targets per `# skip` headers), `11` extension fixtures (`tests/extensions/`), and `23` negative fixtures (`tests/negative/`) pass hermetically inside `nix flake check` (`152/152` tests, zero compiler defects):
+Every upstream fixture (`77` upstream QBE fixtures, plus `LICENSE`, `78` files total in `tests/fixtures/qbe/`, yielding `59`/`58`/`56` active targets per `# skip` headers), `11` extension fixtures (`tests/extensions/`), and `23` negative fixtures (`tests/negative/`) pass hermetically inside `nix flake check`, which executes `152/152` tests (`148` in `unit-and-native` including `bench_slow_qbe_latency_all_targets`, plus `2` in `cross-amd64` and `2` in `cross-rv64`). Two additional host-side checks require the external upstream C QBE checkout (`QBE_UPSTREAM_DIR`) — `drop_in_upstream_tools_test_sh_smoke` (`tests/integration/native_host.rs:274-275`) and `bench_arm64_asm_instruction_count_parity` (`tests/integration/perf_and_size.rs:521-666`) — and are explicitly excluded from the Nix sandbox via `--skip` in `flake.nix:127` and verified directly on the host:
 
 #diag-table(
-  ([Verification Suite], [Targets & Scope], [Observed Result & Oracle]),
+  ([Verification Suite], [Scope & Execution Context], [Observed Result & Oracle]),
   (
-    ([Native Host (`native_host.rs`)], [`arm64` (`58/58`, `dark.ssa` skipped)], [PASS (`58/58`): compiled, linked with `gcc`, executed natively on `aarch64-linux`.]),
-    ([Drop-In Upstream (`tools/test.sh`)], [`arm64` via `bin=./result/bin/qbe`], [PASS (`All is fine!`): upstream shell harness passes verbatim; `/tmp/qbe.zzzz*` cleaned.]),
-    ([QEMU Cross-Arch (`cross_qemu.rs`)], [`amd64_sysv` (`59/59`), `rv64` (`58/58 + 3` LP64D)], [PASS: `3.07s` (`cross-amd64`), `0.72s` (`cross-rv64`) via Nix `pkgsCross` + `qemu-user`.]),
-    ([Apple / Win64 (`clang_targets.rs`)], [`amd64_apple` (`59`), `arm64_apple` (`58`), `amd64_win` (`56`)], [PASS: `clang` object assembly + `hi_off_store` `x18` probe + Win64 `-dL` `live: 7 16`.]),
-    ([Extensions (`extensions.rs`)], [`11/11` fixtures across all 6 targets], [PASS: RLE `1 GiB` type, hex floats, RV64 LP64D `-O2` boundary, TLS/extern, `dbgloc`.]),
-    ([Negative Parity (`negative.rs`)], [`23/23` invalid IR & unsupported features], [PASS: structured `Err(CompileError)` with zero panics (`3` `Type` + Win64 `SExt` `UnsupportedTargetFeature`).]),
+    ([Native Host (`native_host.rs`)], [Hermetic Nix: `arm64` (`58/58`, `dark.ssa` skipped)], [PASS (`58/58`): compiled, linked with `gcc`, executed natively on `aarch64-linux`.]),
+    ([QEMU Cross-Arch (`cross_qemu.rs`)], [Hermetic Nix: `amd64_sysv` (`59/59`), `rv64` (`58/58 + 3` LP64D)], [PASS: `3.07s` (`cross-amd64`), `0.72s` (`cross-rv64`) via Nix `pkgsCross` + `qemu-user`; RV64 LP64D drivers compiled at `-O2` (`cross_qemu.rs:303,307,356`).]),
+    ([Apple / Win64 (`clang_targets.rs`)], [Hermetic Nix: `amd64_apple` (`59`), `arm64_apple` (`58`), `amd64_win` (`56`)], [PASS: `clang` object assembly + `hi_off_store` `x18` probe + Win64 `-dL` `live: 7 16`.]),
+    ([Extensions (`extensions.rs`)], [Hermetic Nix: `11/11` fixtures (`tests/extensions/`)], [PASS: RLE `1 GiB` type & `alloc1`/`alloc2` (6 targets), `extern`/`thread` order (`amd64_sysv`/`amd64_apple`/`arm64_apple`), `dbgfile`/`dbgloc`, `.comm`, quoted globals, multifile FP pool, RV64 LP64D asm & host run (C99 hex floats in `lexer.rs:801` & `_slow.qbe`).]),
+    ([Negative Parity (`negative.rs`)], [Hermetic Nix: `23/23` invalid IR & unsupported features], [PASS: structured `Err(CompileError)` with zero panics (`3` `Type` + Win64 `SExt` `UnsupportedTargetFeature`).]),
+    ([Drop-In Upstream (`tools/test.sh`)], [Host-side only (`--skip` in `flake.nix:127`; needs `QBE_UPSTREAM_DIR`)], [PASS (`All is fine!`): `arm64` via `bin=./result/bin/qbe`; upstream shell harness passes verbatim; `/tmp/qbe.zzzz*` cleaned.]),
   ),
   col-widths: (1.5fr, 1.85fr, 2.35fr),
 )
@@ -716,11 +716,11 @@ Directly auditing `/home/smunix/Projects/oss/c/qbe` (`37` `.c`/`.h` files exclud
 
 = Chapter 8: Empirical Performance & Code-Size Telemetry
 
-All performance and code-size measurements in this chapter were captured live during Task `W6-1` (`tests/integration/perf_and_size.rs:390-612`) on an exclusive, idle `aarch64-linux` host CPU (`PERF_FIXES: none`). Reference C QBE baselines were compiled out-of-tree at `-O2` into a `tempfile::tempdir()` without modifying `/home/smunix/Projects/oss/c/qbe`. Each `_slow.qbe` measurement ran `3` iterations per target across all `6` `TargetKind::ALL` variants while asserting byte-identical determinism across all three runs.
+All performance and code-size measurements in this chapter were captured live during Task `W6-1` (`tests/integration/perf_and_size.rs:443-666`) on an exclusive, idle `aarch64-linux` host CPU (`PERF_FIXES: none`). Reference C QBE baselines were compiled out-of-tree at `-O2` into a `tempfile::tempdir()` without modifying `/home/smunix/Projects/oss/c/qbe`. Each `_slow.qbe` measurement ran `3` iterations per target across all `6` `TargetKind::ALL` variants while asserting byte-identical determinism across all three runs.
 
 == `_slow.qbe` Compilation Latency Across All Six Targets
 
-The stress fixture `tests/fixtures/qbe/_slow.qbe` contains `35,762` lines of SSA IR across `105` functions, heavily exercising GVN, GCM, liveness bitsets, spilling, and register allocation. `bench_slow_qbe_latency_all_targets` (`tests/integration/perf_and_size.rs:390-465`) records in-process release and debug timings alongside same-machine C QBE `-O2` subprocess timings:
+The stress fixture `tests/fixtures/qbe/_slow.qbe` contains `35,762` lines of SSA IR across `105` functions, heavily exercising GVN, GCM, liveness bitsets, spilling, and register allocation. `bench_slow_qbe_latency_all_targets` (`tests/integration/perf_and_size.rs:443-519`) records in-process release and debug timings alongside same-machine C QBE `-O2` subprocess timings:
 
 #diag-table(
   ([Target], [qbe-rs Rel. (min / med / max)], [Budget], [C QBE `-O2`], [Ratio (Lat / Insn)], [Debug Med.], [Emitted Insns / Bytes]),
@@ -745,7 +745,7 @@ The stress fixture `tests/fixtures/qbe/_slow.qbe` contains `35,762` lines of SSA
 
 == `arm64` 58-Fixture Assembly Instruction-Count Parity
 
-`bench_arm64_asm_instruction_count_parity` (`tests/integration/perf_and_size.rs:468-612`) compiles all `58` active `arm64` upstream fixtures (`dark.ssa` skipped) through both `qbe-rs` and out-of-tree C QBE `-O2` and counts emitted machine instructions (excluding directives, labels, and comments):
+`bench_arm64_asm_instruction_count_parity` (`tests/integration/perf_and_size.rs:521-666`) compiles all `58` active `arm64` upstream fixtures (`dark.ssa` skipped) through both `qbe-rs` and out-of-tree C QBE `-O2` and counts emitted machine instructions (excluding directives, labels, and comments):
 
 #diag-table(
   ([Fixture / Aggregate], [qbe-rs Insns], [C QBE `-O2`], [Ratio (`qbe-rs / C`)], [Parity Status & Notes]),
@@ -763,7 +763,7 @@ The stress fixture `tests/fixtures/qbe/_slow.qbe` contains `35,762` lines of SSA
 
 == Peak Resident Memory on `1 GiB` RLE Aggregates (`VmHWM`)
 
-To empirically confirm Chapter 2's $O(|A|)$ RLE complexity theorem, `ext_large_rle_type_compiles_all_targets_within_rss_budget_and_runs` (`tests/integration/extensions.rs:488-552`) compiles `tests/extensions/large_rle_type.ssa` (declaring a `1 GiB` byte-array aggregate) across all six targets and measures Linux `/proc/self/status` `VmHWM` (peak high-water-mark resident set size, capturing even short-lived allocations freed before return). Across all six targets combined, the monotonic `VmHWM` delta is *`2,224 KiB`* (`2.17 MiB`), sitting nearly `30x` beneath the `64 MiB` budget and `470x` smaller than the `1 GiB` aggregate it lays out.
+To empirically confirm Chapter 2's $O(|A|)$ RLE complexity theorem, `ext_large_rle_type_compiles_all_targets_within_rss_budget_and_runs` (`tests/integration/extensions.rs:727-800`) compiles `tests/extensions/large_rle_type.ssa` (declaring a `1 GiB` byte-array aggregate) across all six targets and measures Linux `/proc/self/status` `VmHWM` (peak high-water-mark resident set size, capturing even short-lived allocations freed before return). Across all six targets combined, the monotonic `VmHWM` delta is *`2,224 KiB`* (`2.17 MiB`), sitting nearly `30x` beneath the `64 MiB` budget and `470x` smaller than the `1 GiB` aggregate it lays out.
 
 = References
 
